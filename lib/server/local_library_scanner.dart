@@ -65,12 +65,12 @@ class LocalLibraryScanner {
     } catch (_) {}
   }
 
-  static bool _isIgnoredDir(String name) {
+  static bool isIgnoredDir(String name) {
     final l = name.toLowerCase();
     return _ignoredDirs.contains(l) || l.startsWith('.');
   }
 
-  static bool _isIgnoredFile(String name) {
+  static bool isIgnoredFile(String name) {
     final l = name.toLowerCase();
     return _previewIgnoreFiles.contains(l) || l.startsWith('.');
   }
@@ -456,7 +456,7 @@ class LocalLibraryScanner {
 
       for (final f in files) {
         final bn = _base(f.path);
-        if (_isIgnoredFile(bn)) continue;
+        if (isIgnoredFile(bn)) continue;
         int sz;
         try {
           sz = f.lengthSync();
@@ -479,7 +479,7 @@ class LocalLibraryScanner {
 
       for (final d in dirs) {
         final bn = _base(d.path);
-        if (_isIgnoredDir(bn)) continue;
+        if (isIgnoredDir(bn)) continue;
         if (relPrefix.isEmpty && excludedSubNames.contains(bn.toLowerCase())) continue;
         final nextPrefix = relPrefix.isEmpty ? bn : '$relPrefix/$bn';
         walk(d, nextPrefix);
@@ -547,7 +547,7 @@ class LocalLibraryScanner {
       final list = dir
           .listSync(followLinks: false)
           .whereType<Directory>()
-          .where((d) => !_isIgnoredDir(_base(d.path)))
+          .where((d) => !isIgnoredDir(_base(d.path)))
           .toList();
       list.sort((a, b) => naturalCompare(_base(a.path), _base(b.path)));
       return list;

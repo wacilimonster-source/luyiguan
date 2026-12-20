@@ -83,9 +83,9 @@ void FlutterWindow::SetupSystemChannel() {
         if (method == "getAppVersion") {
           flutter::EncodableMap map;
           map[flutter::EncodableValue("versionName")] =
-              flutter::EncodableValue("1.1.1");
+              flutter::EncodableValue("1.1.2");
           map[flutter::EncodableValue("versionCode")] =
-              flutter::EncodableValue(3);
+              flutter::EncodableValue(4);
           result->Success(flutter::EncodableValue(map));
         } else if (method == "setFullscreen") {
           bool fs = GetBoolArg(args, "value", false);

@@ -24,13 +24,17 @@ class _LanHostTabState extends State<LanHostTab> {
     setState(() => _configuringFw = true);
     final ok = await EmbeddedLanServer.configureWindowsFirewall(
       httpPort: state.lanPort,
-      udpPort: EmbeddedLanServer.defaultUdpPort,
+      udpPort: state.lanUdpPort,
     );
     if (!mounted) return;
     setState(() => _configuringFw = false);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(ok ? '已配置 Windows 防火墙（专用网络放通 TCP ${state.lanPort} / UDP 8766）' : '防火墙配置未完成或已取消授权'),
+        content: Text(
+          ok
+              ? '已配置 Windows 防火墙（专用网络放通 TCP ${state.lanPort} / UDP ${state.lanUdpPort}）'
+              : '防火墙配置未完成或已取消授权',
+        ),
       ),
     );
   }
@@ -38,7 +42,9 @@ class _LanHostTabState extends State<LanHostTab> {
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
-    final primaryIp = state.lanIps.isNotEmpty ? state.lanIps.first : '127.0.0.1';
+    final primaryIp = state.lanIps.isNotEmpty
+        ? state.lanIps.first
+        : '127.0.0.1';
     final hostname = Platform.localHostname;
     final pin = state.pairingPin;
     final pairUri =
@@ -64,7 +70,9 @@ class _LanHostTabState extends State<LanHostTab> {
                       height: 12,
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
-                        color: state.isLanServerRunning ? AppColors.green : AppColors.danger,
+                        color: state.isLanServerRunning
+                            ? AppColors.green
+                            : AppColors.danger,
                       ),
                     ),
                     const SizedBox(width: 10),
@@ -76,12 +84,18 @@ class _LanHostTabState extends State<LanHostTab> {
                             state.isLanServerRunning
                                 ? '内置局域网服务运行中（已替代 Python 脚本）'
                                 : '局域网服务已停止',
-                            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                            ),
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            '监听端口：HTTP ${state.lanPort} / UDP ${EmbeddedLanServer.defaultUdpPort} · 媒体库：${state.mediaRoot}',
-                            style: const TextStyle(color: AppColors.muted, fontSize: 12.5),
+                            '监听端口：HTTP ${state.lanPort} / UDP ${state.lanUdpPort} · 媒体库：${state.mediaRoot}',
+                            style: const TextStyle(
+                              color: AppColors.muted,
+                              fontSize: 12.5,
+                            ),
                           ),
                         ],
                       ),
@@ -99,18 +113,28 @@ class _LanHostTabState extends State<LanHostTab> {
                   children: [
                     for (final ip in state.lanIps)
                       ActionChip(
-                        avatar: const Icon(Icons.wifi_rounded, size: 15, color: AppColors.green),
+                        avatar: const Icon(
+                          Icons.wifi_rounded,
+                          size: 15,
+                          color: AppColors.green,
+                        ),
                         label: Text('http://$ip:${state.lanPort}'),
                         onPressed: () {
-                          Clipboard.setData(ClipboardData(text: 'http://$ip:${state.lanPort}'));
+                          Clipboard.setData(
+                            ClipboardData(text: 'http://$ip:${state.lanPort}'),
+                          );
                           ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('已复制局域网地址：$ip:${state.lanPort}')),
+                            SnackBar(
+                              content: Text('已复制局域网地址：$ip:${state.lanPort}'),
+                            ),
                           );
                         },
                       ),
                     if (stats != null)
                       Chip(
-                        label: Text('${stats.cols} 合集 · ${stats.vids} 视频 · ${stats.imgs} 图片 · ${stats.sizeStr}'),
+                        label: Text(
+                          '${stats.cols} 合集 · ${stats.vids} 视频 · ${stats.imgs} 图片 · ${stats.sizeStr}',
+                        ),
                       ),
                   ],
                 ),
@@ -120,7 +144,9 @@ class _LanHostTabState extends State<LanHostTab> {
                   runSpacing: 8,
                   children: [
                     FilledButton.icon(
-                      style: FilledButton.styleFrom(backgroundColor: AppColors.accent),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: AppColors.accent,
+                      ),
                       onPressed: () {
                         state.resetPairingPin();
                         ScaffoldMessenger.of(context).showSnackBar(
@@ -131,12 +157,18 @@ class _LanHostTabState extends State<LanHostTab> {
                       label: const Text('重新生成 PIN'),
                     ),
                     OutlinedButton.icon(
-                      onPressed: _configuringFw ? null : () => _configFirewall(state),
+                      onPressed: _configuringFw
+                          ? null
+                          : () => _configFirewall(state),
                       icon: const Icon(Icons.security_rounded, size: 18),
-                      label: Text(_configuringFw ? '正在请求管理员授权…' : '配置 Windows 防火墙（专用网络）'),
+                      label: Text(
+                        _configuringFw ? '正在请求管理员授权…' : '配置 Windows 防火墙（专用网络）',
+                      ),
                     ),
                     OutlinedButton.icon(
-                      onPressed: state.isScanning ? null : () => state.rescanLibrary(),
+                      onPressed: state.isScanning
+                          ? null
+                          : () => state.rescanLibrary(),
                       icon: state.isScanning
                           ? const SizedBox(
                               width: 14,
@@ -168,12 +200,18 @@ class _LanHostTabState extends State<LanHostTab> {
                     children: [
                       const Text(
                         '扫码配对 Android App',
-                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                       const SizedBox(height: 4),
                       const Text(
                         '打开手机 AV Pocket → 扫码配对',
-                        style: TextStyle(color: AppColors.muted, fontSize: 12.5),
+                        style: TextStyle(
+                          color: AppColors.muted,
+                          fontSize: 12.5,
+                        ),
                       ),
                       const SizedBox(height: 14),
                       QrCodeWidget(data: pairUri, size: 210),
@@ -206,14 +244,20 @@ class _LanHostTabState extends State<LanHostTab> {
                     children: [
                       const Text(
                         '手机扫码下载 APK 安装包',
-                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                       const SizedBox(height: 4),
                       Text(
                         state.hasLocalApk
                             ? '局域网高速直下（${fmtSize(File(state.localApkPath).lengthSync())}）'
                             : '未检测到 _工具\\AV_Pocket.apk',
-                        style: const TextStyle(color: AppColors.muted, fontSize: 12.5),
+                        style: const TextStyle(
+                          color: AppColors.muted,
+                          fontSize: 12.5,
+                        ),
                       ),
                       const SizedBox(height: 14),
                       if (state.hasLocalApk)
@@ -231,14 +275,20 @@ class _LanHostTabState extends State<LanHostTab> {
                           child: const Text(
                             '将 AV_Pocket.apk\n放入 _工具/ 目录即可扫码下载',
                             textAlign: TextAlign.center,
-                            style: TextStyle(color: AppColors.muted, fontSize: 12),
+                            style: TextStyle(
+                              color: AppColors.muted,
+                              fontSize: 12,
+                            ),
                           ),
                         ),
                       const SizedBox(height: 14),
                       SelectableText(
                         state.hasLocalApk ? apkUrl : 'GitHub Releases 也可直接下载更新',
                         textAlign: TextAlign.center,
-                        style: const TextStyle(color: AppColors.muted, fontSize: 11),
+                        style: const TextStyle(
+                          color: AppColors.muted,
+                          fontSize: 11,
+                        ),
                       ),
                     ],
                   ),
@@ -258,7 +308,10 @@ class _LanHostTabState extends State<LanHostTab> {
               children: [
                 Text(
                   '已配对手机设备 (${devices.length})',
-                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
                 const SizedBox(height: 10),
                 if (devices.isEmpty)
@@ -272,16 +325,27 @@ class _LanHostTabState extends State<LanHostTab> {
                       children: [
                         ListTile(
                           contentPadding: EdgeInsets.zero,
-                          leading: const Icon(Icons.phone_android_rounded, color: AppColors.accent),
-                          title: Text(d.deviceName, style: const TextStyle(fontWeight: FontWeight.w600)),
+                          leading: const Icon(
+                            Icons.phone_android_rounded,
+                            color: AppColors.accent,
+                          ),
+                          title: Text(
+                            d.deviceName,
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
                           subtitle: Text(
                             'ID: ${d.id} · 最近活跃: ${fmtViewTime(d.lastUsedAt)}',
-                            style: const TextStyle(color: AppColors.muted, fontSize: 12),
+                            style: const TextStyle(
+                              color: AppColors.muted,
+                              fontSize: 12,
+                            ),
                           ),
                           trailing: OutlinedButton(
                             style: OutlinedButton.styleFrom(
                               foregroundColor: const Color(0xFFFCA5A5),
-                              side: BorderSide(color: AppColors.danger.withValues(alpha: 0.45)),
+                              side: BorderSide(
+                                color: AppColors.danger.withValues(alpha: 0.45),
+                              ),
                             ),
                             onPressed: () => state.revokeDevice(d.id),
                             child: const Text('吊销令牌'),

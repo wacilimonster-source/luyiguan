@@ -21,6 +21,11 @@ void main() {
     img.fill(sampleImg, color: img.ColorRgb8(45, 212, 191));
     final imgFile = File('${colDir.path}/cover.png');
     await imgFile.writeAsBytes(img.encodePng(sampleImg));
+    // Hidden/ignored files must also be skipped by /api/list (BUG-07 parity)
+    await File('${colDir.path}/.keep').writeAsString('hidden');
+    await File('${colDir.path}/Thumbs.db').writeAsBytes([1, 2, 3]);
+    await Directory('${colDir.path}/.hidden_dir').create();
+    await File('${colDir.path}/.hidden_dir/secret.mp4').writeAsBytes([1, 2, 3]);
 
     final dataDir = Directory('${tmp.path}/_工具');
     await dataDir.create(recursive: true);
@@ -102,6 +107,15 @@ void main() {
       resp = await req.close();
       expect(resp.statusCode, 403);
       await resp.drain<void>();
+
+      // 7b. /api/list skips hidden files and ignored dirs (BUG-07 parity)
+      req = await client.getUrl(Uri.parse('http://127.0.0.1:28865/api/list?path=01_JAV/TestCol'));
+      resp = await req.close();
+      expect(resp.statusCode, 200);
+      final listBody = jsonDecode(await utf8.decoder.bind(resp).join()) as Map<String, dynamic>;
+      final listedNames = (listBody['files'] as List).map((e) => (e as List)[0]).toList();
+      expect(listedNames, ['cover.png', 'sample.mp4']);
+      expect(listBody['subdir_names'], isEmpty);
 
       // 8. UDP discovery
       final udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);

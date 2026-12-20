@@ -378,8 +378,25 @@ class _ZoomableImagePage extends StatefulWidget {
   State<_ZoomableImagePage> createState() => _ZoomableImagePageState();
 }
 
+/// Builds a double-tap zoom matrix that keeps [focalPoint] centered within
+/// [viewportSize] and clamps translation so the image cannot drift off-screen.
+Matrix4 buildDoubleTapZoomMatrix({
+  required Offset focalPoint,
+  required Size viewportSize,
+  double scale = 2.4,
+}) {
+  final minDx = viewportSize.width * (1 - scale);
+  final minDy = viewportSize.height * (1 - scale);
+  final dx = (focalPoint.dx * (1 - scale)).clamp(minDx, 0.0);
+  final dy = (focalPoint.dy * (1 - scale)).clamp(minDy, 0.0);
+  return Matrix4.identity()
+    ..translateByDouble(dx, dy, 0, 1)
+    ..scaleByDouble(scale, scale, 1, 1);
+}
+
 class _ZoomableImagePageState extends State<_ZoomableImagePage> {
   final TransformationController _tx = TransformationController();
+  Offset? _doubleTapPos;
   double _dragY = 0;
 
   @override
@@ -392,52 +409,49 @@ class _ZoomableImagePageState extends State<_ZoomableImagePage> {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: widget.onTap,
-      onDoubleTap: () {
-        if (_isZoomed) {
-          _tx.value = Matrix4.identity();
-        } else {
-          _tx.value = Matrix4.identity()..scaleByDouble(2.4, 2.4, 1, 1);
-        }
-      },
-      onVerticalDragUpdate: (d) {
-        if (_isZoomed) return;
-        if (d.delta.dy > 0 || _dragY > 0) {
-          setState(() => _dragY = (_dragY + d.delta.dy).clamp(0, 260));
-        }
-      },
-      onVerticalDragEnd: (_) {
-        if (_dragY > 110) {
-          widget.onPullDownDismiss();
-        } else {
-          setState(() => _dragY = 0);
-        }
-      },
-      child: Transform.translate(
-        offset: Offset(0, _dragY),
-        child: InteractiveViewer(
-          transformationController: _tx,
-          minScale: 1.0,
-          maxScale: 5.0,
-          child: Center(
-            child: (widget.localFilePath != null && File(widget.localFilePath!).existsSync())
-                ? Image.file(
-                    File(widget.localFilePath!),
-                    fit: BoxFit.contain,
-                    errorBuilder: (_, _, _) => const Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.broken_image_outlined, color: AppColors.muted, size: 42),
-                        SizedBox(height: 8),
-                        Text('图片加载失败', style: TextStyle(color: AppColors.muted)),
-                      ],
-                    ),
-                  )
-                : Platform.isWindows
-                    ? Image.network(
-                        widget.imageUrl,
-                        headers: widget.headers,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final viewportSize = Size(constraints.maxWidth, constraints.maxHeight);
+        return GestureDetector(
+          onTap: widget.onTap,
+          onDoubleTapDown: (d) => _doubleTapPos = d.localPosition,
+          onDoubleTap: () {
+            setState(() {
+              if (_isZoomed) {
+                _tx.value = Matrix4.identity();
+              } else {
+                final focal = _doubleTapPos ??
+                    Offset(viewportSize.width / 2, viewportSize.height / 2);
+                _tx.value = buildDoubleTapZoomMatrix(
+                  focalPoint: focal,
+                  viewportSize: viewportSize,
+                );
+              }
+            });
+          },
+          onVerticalDragUpdate: (d) {
+            if (_isZoomed) return;
+            if (d.delta.dy > 0 || _dragY > 0) {
+              setState(() => _dragY = (_dragY + d.delta.dy).clamp(0, 260));
+            }
+          },
+          onVerticalDragEnd: (_) {
+            if (_dragY > 110) {
+              widget.onPullDownDismiss();
+            } else {
+              setState(() => _dragY = 0);
+            }
+          },
+          child: Transform.translate(
+            offset: Offset(0, _dragY),
+            child: InteractiveViewer(
+              transformationController: _tx,
+              minScale: 1.0,
+              maxScale: 5.0,
+              child: Center(
+                child: (widget.localFilePath != null && File(widget.localFilePath!).existsSync())
+                    ? Image.file(
+                        File(widget.localFilePath!),
                         fit: BoxFit.contain,
                         errorBuilder: (_, _, _) => const Column(
                           mainAxisSize: MainAxisSize.min,
@@ -448,24 +462,40 @@ class _ZoomableImagePageState extends State<_ZoomableImagePage> {
                           ],
                         ),
                       )
-                    : CachedNetworkImage(
-                        imageUrl: widget.imageUrl,
-                        cacheManager: PrivateCacheManager.instance,
-                        httpHeaders: widget.headers,
-                        fit: BoxFit.contain,
-                        placeholder: (ctx, url) => const CircularProgressIndicator(strokeWidth: 2),
-                        errorWidget: (ctx, url, err) => const Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.broken_image_outlined, color: AppColors.muted, size: 42),
-                            SizedBox(height: 8),
-                            Text('图片加载失败', style: TextStyle(color: AppColors.muted)),
-                          ],
-                        ),
-                      ),
+                    : Platform.isWindows
+                        ? Image.network(
+                            widget.imageUrl,
+                            headers: widget.headers,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, _, _) => const Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.broken_image_outlined, color: AppColors.muted, size: 42),
+                                SizedBox(height: 8),
+                                Text('图片加载失败', style: TextStyle(color: AppColors.muted)),
+                              ],
+                            ),
+                          )
+                        : CachedNetworkImage(
+                            imageUrl: widget.imageUrl,
+                            cacheManager: PrivateCacheManager.instance,
+                            httpHeaders: widget.headers,
+                            fit: BoxFit.contain,
+                            placeholder: (ctx, url) => const CircularProgressIndicator(strokeWidth: 2),
+                            errorWidget: (ctx, url, err) => const Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.broken_image_outlined, color: AppColors.muted, size: 42),
+                                SizedBox(height: 8),
+                                Text('图片加载失败', style: TextStyle(color: AppColors.muted)),
+                              ],
+                            ),
+                          ),
+              ),
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }

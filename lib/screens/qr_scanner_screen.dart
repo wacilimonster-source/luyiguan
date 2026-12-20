@@ -53,6 +53,61 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
           MobileScanner(
             controller: _controller,
             onDetect: _onDetect,
+            errorBuilder: (context, error, child) {
+              final detail = switch (error.errorCode) {
+                MobileScannerErrorCode.permissionDenied => '未授予相机权限，请在系统设置中允许访问相机。',
+                MobileScannerErrorCode.unsupported => '当前设备不支持相机扫码，请返回使用手动配对。',
+                _ => '相机启动失败：${error.errorDetails?.message ?? error.errorCode.name}',
+              };
+              return Container(
+                color: Colors.black,
+                alignment: Alignment.center,
+                padding: const EdgeInsets.symmetric(horizontal: 28),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.videocam_off_rounded,
+                      color: AppColors.amber,
+                      size: 48,
+                    ),
+                    const SizedBox(height: 12),
+                    const Text(
+                      '扫码相机暂不可用',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      detail,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.white70, fontSize: 13),
+                    ),
+                    const SizedBox(height: 18),
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 8,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: () => _controller.start(),
+                          icon: const Icon(Icons.refresh_rounded, size: 18),
+                          label: const Text('重试'),
+                        ),
+                        FilledButton.icon(
+                          onPressed: () => Navigator.of(context).pop(),
+                          icon: const Icon(Icons.keyboard_rounded, size: 18),
+                          label: const Text('返回手动配对'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            },
           ),
           Center(
             child: Container(

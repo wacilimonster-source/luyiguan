@@ -1,5 +1,23 @@
 import 'package:flutter/material.dart';
 
+/// Typography shared by every screen and Material surface.
+///
+/// The Windows engine's default family is Segoe UI, which has no Han glyphs.
+/// Leaving Chinese text to implicit fallback can mix Japanese-style glyph
+/// variants with synthetic bold weights at small UI sizes. Bundling Noto Sans
+/// SC gives the app deterministic Simplified Chinese shapes and real 400/500/
+/// 700 weight faces on Windows and Android alike.
+class AppFonts {
+  AppFonts._();
+
+  static const String sans = 'Noto Sans SC';
+  static const List<String> fallback = <String>[
+    'Microsoft YaHei UI',
+    'Segoe UI',
+    'Roboto',
+  ];
+}
+
 class AppColors {
   static const Color bg = Color(0xFF0D1017);
   static const Color panel = Color(0xFF151A24);
@@ -17,7 +35,12 @@ class AppColors {
 }
 
 ThemeData buildAppTheme() {
-  final base = ThemeData.dark(useMaterial3: true);
+  final base = ThemeData(
+    brightness: Brightness.dark,
+    useMaterial3: true,
+    fontFamily: AppFonts.sans,
+    fontFamilyFallback: AppFonts.fallback,
+  );
   return base.copyWith(
     scaffoldBackgroundColor: AppColors.bg,
     colorScheme: const ColorScheme.dark(
@@ -36,6 +59,8 @@ ThemeData buildAppTheme() {
       scrolledUnderElevation: 0,
       surfaceTintColor: Colors.transparent,
       titleTextStyle: TextStyle(
+        fontFamily: AppFonts.sans,
+        fontFamilyFallback: AppFonts.fallback,
         color: AppColors.text,
         fontSize: 18,
         fontWeight: FontWeight.w600,
@@ -83,7 +108,11 @@ ThemeData buildAppTheme() {
     ),
     snackBarTheme: SnackBarThemeData(
       backgroundColor: AppColors.card,
-      contentTextStyle: const TextStyle(color: AppColors.text),
+      contentTextStyle: const TextStyle(
+        color: AppColors.text,
+        fontFamily: AppFonts.sans,
+        fontFamilyFallback: AppFonts.fallback,
+      ),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(10),
         side: const BorderSide(color: AppColors.border),
@@ -93,7 +122,11 @@ ThemeData buildAppTheme() {
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: AppColors.panel,
-      hintStyle: const TextStyle(color: AppColors.muted),
+      hintStyle: const TextStyle(
+        color: AppColors.muted,
+        fontFamily: AppFonts.sans,
+        fontFamilyFallback: AppFonts.fallback,
+      ),
       contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(10),

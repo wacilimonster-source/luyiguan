@@ -24,13 +24,34 @@ String? _parseMediaRootArg(List<String> args) {
   return null;
 }
 
+int? _parseLanPortArg(List<String> args) {
+  for (var i = 0; i < args.length; i++) {
+    final a = args[i];
+    String? raw;
+    if (a.startsWith('--lan-port=')) {
+      raw = a.substring('--lan-port='.length).trim();
+    } else if (a == '--lan-port' && i + 1 < args.length) {
+      raw = args[i + 1].trim();
+    }
+    if (raw == null || raw.isEmpty) continue;
+    final port = int.tryParse(raw);
+    if (port != null && port >= 1024 && port <= 65534) return port;
+  }
+  return null;
+}
+
 void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
   final initialMediaRoot = _parseMediaRootArg(args);
+  final initialLanPort = _parseLanPortArg(args);
   runApp(
     ChangeNotifierProvider(
-      create: (_) => AppState()..init(initialMediaRoot: initialMediaRoot),
+      create: (_) => AppState()
+        ..init(
+          initialMediaRoot: initialMediaRoot,
+          initialLanPort: initialLanPort,
+        ),
       child: const AVPocketApp(),
     ),
   );
@@ -55,7 +76,10 @@ class AVPocketApp extends StatelessWidget {
                   children: [
                     CircularProgressIndicator(),
                     SizedBox(height: 14),
-                    Text('正在初始化 AV Pocket…', style: TextStyle(color: AppColors.muted)),
+                    Text(
+                      '正在初始化 AV Pocket…',
+                      style: TextStyle(color: AppColors.muted),
+                    ),
                   ],
                 ),
               ),

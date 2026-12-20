@@ -40,6 +40,28 @@ class UpdateInfo {
   String get sourceLabel => source == 'lan' ? '局域网 PC' : 'GitHub Release';
 }
 
+class UpdateCancelToken {
+  bool _cancelled = false;
+  void Function()? _onCancel;
+
+  bool get isCancelled => _cancelled;
+
+  void _attach(void Function()? fn) {
+    _onCancel = fn;
+    if (_cancelled && fn != null) {
+      fn();
+    }
+  }
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    final fn = _onCancel;
+    _onCancel = null;
+    fn?.call();
+  }
+}
+
 class UpdateService {
   static const String githubOwner = 'wacilimonster-source';
   static const String githubRepo = 'luyiguan';
@@ -243,7 +265,9 @@ class UpdateService {
   static Future<bool> downloadAndInstall(
     UpdateInfo info, {
     required void Function(int received, int total) onProgress,
+    UpdateCancelToken? cancelToken,
   }) async {
+    if (cancelToken?.isCancelled == true) return false;
     if (Platform.isWindows || info.downloadUrl.isEmpty) {
       return SystemChannel.openUrl(
         info.downloadUrl.isNotEmpty ? info.downloadUrl : info.htmlUrl,
@@ -251,6 +275,7 @@ class UpdateService {
     }
 
     final filesDir = await getApplicationSupportDirectory();
+    if (cancelToken?.isCancelled == true) return false;
     final updDir = Directory('${filesDir.path}${Platform.pathSeparator}updates');
     if (!await updDir.exists()) {
       await updDir.create(recursive: true);
@@ -267,6 +292,11 @@ class UpdateService {
 
     final client = http.Client();
     IOSink? sink;
+    cancelToken?._attach(() {
+      try {
+        client.close();
+      } catch (_) {}
+    });
     try {
       final req = http.Request('GET', Uri.parse(info.downloadUrl));
       req.headers.addAll({
@@ -274,23 +304,56 @@ class UpdateService {
         ...info.downloadHeaders,
       });
       final resp = await client.send(req).timeout(const Duration(seconds: 30));
+      if (cancelToken?.isCancelled == true) {
+        return false;
+      }
       if (resp.statusCode != 200) {
         throw HttpException('下载失败 (HTTP ${resp.statusCode})');
       }
       final total = resp.contentLength ?? info.assetSize;
       var received = 0;
-      sink = destFile.openWrite();
+      final fileSink = destFile.openWrite();
+      sink = fileSink;
       await for (final chunk in resp.stream) {
-        sink.add(chunk);
+        if (cancelToken?.isCancelled == true) {
+          await fileSink.close();
+          sink = null;
+          try {
+            if (await destFile.exists()) await destFile.delete();
+          } catch (_) {}
+          return false;
+        }
+        fileSink.add(chunk);
         received += chunk.length;
         onProgress(received, total);
       }
-      await sink.flush();
-      await sink.close();
+      await fileSink.flush();
+      await fileSink.close();
       sink = null;
+      if (cancelToken?.isCancelled == true) {
+        try {
+          if (await destFile.exists()) await destFile.delete();
+        } catch (_) {}
+        return false;
+      }
       return await SystemChannel.installApk(destFile.path);
+    } catch (_) {
+      if (cancelToken?.isCancelled == true) {
+        try {
+          await sink?.close();
+        } catch (_) {}
+        sink = null;
+        try {
+          if (await destFile.exists()) await destFile.delete();
+        } catch (_) {}
+        return false;
+      }
+      rethrow;
     } finally {
-      await sink?.close();
+      cancelToken?._attach(null);
+      try {
+        await sink?.close();
+      } catch (_) {}
       client.close();
     }
   }

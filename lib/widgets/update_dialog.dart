@@ -26,8 +26,24 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   int _received = 0;
   int _total = 0;
   String? _error;
+  UpdateCancelToken? _cancelToken;
+
+  @override
+  void dispose() {
+    if (_downloading) {
+      _cancelToken?.cancel();
+    }
+    super.dispose();
+  }
+
+  void _cancelDownloadAndClose() {
+    _cancelToken?.cancel();
+    if (mounted) Navigator.of(context).pop();
+  }
 
   Future<void> _startDownload() async {
+    final token = UpdateCancelToken();
+    _cancelToken = token;
     setState(() {
       _downloading = true;
       _received = 0;
@@ -37,15 +53,16 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     try {
       final ok = await UpdateService.downloadAndInstall(
         widget.info,
+        cancelToken: token,
         onProgress: (r, t) {
-          if (!mounted) return;
+          if (!mounted || token.isCancelled) return;
           setState(() {
             _received = r;
             _total = t;
           });
         },
       );
-      if (!mounted) return;
+      if (!mounted || token.isCancelled) return;
       if (ok) {
         Navigator.of(context).pop();
       } else {
@@ -55,7 +72,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         });
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || token.isCancelled) return;
       setState(() {
         _downloading = false;
         _error = '下载失败：$e';
@@ -68,7 +85,14 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     final info = widget.info;
     final progress = _total > 0 ? (_received / _total).clamp(0.0, 1.0) : null;
 
-    return AlertDialog(
+    return PopScope(
+      canPop: !_downloading,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _downloading) {
+          _cancelDownloadAndClose();
+        }
+      },
+      child: AlertDialog(
       title: Row(
         children: [
           const Icon(Icons.system_update_rounded, color: AppColors.green),
@@ -160,8 +184,8 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       actions: _downloading
           ? [
               TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('后台取消'),
+                onPressed: _cancelDownloadAndClose,
+                child: const Text('取消下载'),
               ),
             ]
           : [
@@ -189,6 +213,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                 child: const Text('立即下载并安装'),
               ),
             ],
+      ),
     );
   }
 }

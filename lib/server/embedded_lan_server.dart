@@ -774,36 +774,50 @@ class EmbeddedLanServer {
     final subdirs = root
         .listSync(followLinks: false)
         .whereType<Directory>()
+        .where((d) => !LocalLibraryScanner.isIgnoredDir(baseName(d.path)))
         .map((d) => baseName(d.path))
         .toList()
       ..sort(naturalCompare);
 
     void walk(Directory cur, String prefix) {
       final ents = cur.listSync(followLinks: false);
+      final files = <File>[];
+      final dirs = <Directory>[];
       for (final e in ents) {
-        final bn = baseName(e.path);
-        if (e is Directory) {
-          if (bn.toLowerCase() == '_预览图集') continue;
-          if (prefix.isEmpty && excludes.contains(bn.toLowerCase())) continue;
-          walk(e, prefix.isEmpty ? bn : '$prefix/$bn');
-        } else if (e is File) {
-          int sz;
-          try {
-            sz = e.lengthSync();
-          } catch (_) {
-            continue;
-          }
-          final rel = prefix.isEmpty ? bn : '$prefix/$bn';
-          filesOut.add([rel, sz]);
-          totalSize += sz;
-          if (isVideoName(bn)) {
-            vids++;
-          } else if (isImageName(bn)) {
-            imgs++;
-          } else {
-            other++;
-          }
+        if (e is File) {
+          files.add(e);
+        } else if (e is Directory) {
+          dirs.add(e);
         }
+      }
+      files.sort((a, b) => naturalCompare(baseName(a.path), baseName(b.path)));
+      dirs.sort((a, b) => naturalCompare(baseName(a.path), baseName(b.path)));
+
+      for (final f in files) {
+        final bn = baseName(f.path);
+        if (LocalLibraryScanner.isIgnoredFile(bn)) continue;
+        int sz;
+        try {
+          sz = f.lengthSync();
+        } catch (_) {
+          continue;
+        }
+        final rel = prefix.isEmpty ? bn : '$prefix/$bn';
+        filesOut.add([rel, sz]);
+        totalSize += sz;
+        if (isVideoName(bn)) {
+          vids++;
+        } else if (isImageName(bn)) {
+          imgs++;
+        } else {
+          other++;
+        }
+      }
+      for (final d in dirs) {
+        final bn = baseName(d.path);
+        if (LocalLibraryScanner.isIgnoredDir(bn)) continue;
+        if (prefix.isEmpty && excludes.contains(bn.toLowerCase())) continue;
+        walk(d, prefix.isEmpty ? bn : '$prefix/$bn');
       }
     }
 
