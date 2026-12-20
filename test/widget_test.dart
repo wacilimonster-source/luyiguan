@@ -594,5 +594,15 @@ void main() {
       expect(resolveCodecLabel([null, '', 'no', 'unknown', 'h264']), 'h264');
       expect(resolveCodecLabel(['', 'none'], fallback: '未知'), '未知');
     });
+
+    test('androidVideoControllerConfig switches emulator to mediacodec_embed', () {
+      final emuCfg = androidVideoControllerConfig(useMediaCodecEmbed: true);
+      expect(emuCfg.vo, 'mediacodec_embed');
+      expect(emuCfg.hwdec, 'mediacodec');
+
+      final deviceCfg = androidVideoControllerConfig(useMediaCodecEmbed: false);
+      expect(deviceCfg.vo, isNull);
+      expect(deviceCfg.hwdec, isNull);
+    });
   });
 }

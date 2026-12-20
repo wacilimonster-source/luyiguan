@@ -59,6 +59,21 @@ String resolveCodecLabel(
   return fallback;
 }
 
+/// Selects the Android [VideoControllerConfiguration] for media_kit.
+/// Emulators (and devices where vo=gpu EGL init fails) use mediacodec_embed
+/// direct-to-Surface rendering; physical devices default to vo=gpu.
+VideoControllerConfiguration androidVideoControllerConfig({
+  required bool useMediaCodecEmbed,
+}) {
+  if (useMediaCodecEmbed) {
+    return const VideoControllerConfiguration(
+      vo: 'mediacodec_embed',
+      hwdec: 'mediacodec',
+    );
+  }
+  return const VideoControllerConfiguration();
+}
+
 class VideoPlayerScreen extends StatefulWidget {
   final List<FileEntry> queue;
   final int initialIndex;
@@ -84,12 +99,20 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   late List<FileEntry> _queue;
   late int _index;
+  static bool? _cachedAndroidEmulator;
   late Player _player;
   late VideoController _controller;
+  bool _playerReady = false;
+  bool _forceMediaCodecEmbed = false;
+  bool _voFallbackAttempted = false;
   int _playerGen = 0;
   int _openSeq = 0;
   String _cachedVideoCodec = '';
   String _cachedAudioCodec = '';
+
+  bool get _useMediaCodecEmbed =>
+      Platform.isAndroid &&
+      (_forceMediaCodecEmbed || (_cachedAndroidEmulator ?? false));
 
   final List<StreamSubscription> _subs = [];
   Timer? _hideControlsTimer;
@@ -165,19 +188,22 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
     if (Platform.isAndroid) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-    }
-
-    _createPlayerInstance();
-    if (Platform.isAndroid) {
       _initSystemLevels();
     }
 
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        _focusNode.requestFocus();
-        if (_current != null) _openCurrent();
-      }
-    });
+    if (!Platform.isAndroid || _cachedAndroidEmulator != null) {
+      _createPlayerInstance();
+      _playerReady = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _focusNode.requestFocus();
+          if (_current != null) _openCurrent();
+        }
+      });
+    } else {
+      _playerReady = false;
+      _initAndroidPlayer();
+    }
 
     _progressSyncTimer = Timer.periodic(const Duration(seconds: 10), (_) {
       if (_playing && _duration.inSeconds > 0 && _position.inSeconds >= 3) {
@@ -187,6 +213,23 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _scheduleHideControls();
   }
 
+  Future<void> _initAndroidPlayer() async {
+    bool isEmu = false;
+    try {
+      const ch = MethodChannel('com.alexmercerind/media_kit_video');
+      isEmu = (await ch.invokeMethod<bool>('Utils.IsEmulator')) ?? false;
+    } catch (_) {}
+    _cachedAndroidEmulator = isEmu;
+    if (!mounted) return;
+    _createPlayerInstance();
+    setState(() => _playerReady = true);
+    await WidgetsBinding.instance.endOfFrame;
+    if (mounted && _current != null) {
+      _focusNode.requestFocus();
+      _openCurrent();
+    }
+  }
+
   void _createPlayerInstance() {
     _player = Player(
       configuration: const PlayerConfiguration(
@@ -194,7 +237,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         logLevel: MPVLogLevel.warn,
       ),
     );
-    _controller = VideoController(_player);
+    final videoConfig = Platform.isAndroid
+        ? androidVideoControllerConfig(useMediaCodecEmbed: _useMediaCodecEmbed)
+        : const VideoControllerConfiguration();
+    _controller = VideoController(_player, configuration: videoConfig);
     _bindStreams();
   }
 
@@ -227,13 +273,21 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       if (Platform.isWindows) {
         await safeSet('hwdec', 'auto-safe');
       } else if (Platform.isAndroid) {
-        // Do NOT override `hwdec` on Android: AndroidVideoController forces
-        // hwdec='no' on emulators to avoid broken MediaCodec output.
-        // Restrict hwdec-codecs to modern codecs so MPEG-4/MPEG-2 AVI uses
-        // libmpv's built-in FFmpeg software decoder instead of failing.
-        await safeSet('hwdec-codecs', 'h264,hevc,vp8,vp9,av1');
-        // Allow vo_gpu to initialize on software GL renderers (e.g. SwiftShader).
-        await safeSet('gpu-sw', 'yes');
+        await safeSet('cache-on-disk', 'no');
+        if (_useMediaCodecEmbed) {
+          // vo=mediacodec_embed requires hwdec=mediacodec for all supported
+          // codecs (including MPEG-4 AVI via c2.android.mpeg4.decoder).
+          await safeSet('hwdec-codecs', 'all');
+          // Use Android NDK MediaCodec (AMediaCodec_createDecoderByType) so software
+          // C2 codecs like c2.android.mpeg4.decoder (AVI/MPEG-4) are not filtered out
+          // by FFmpeg's Java MediaCodecList isSoftwareOnly() check.
+          await safeSet('vd-lavc-o', 'ndk_codec=1');
+        } else {
+          // On physical devices with vo=gpu, restrict hwdec-codecs to modern
+          // codecs so legacy MPEG-4/MPEG-2 AVI uses FFmpeg software decode.
+          await safeSet('hwdec-codecs', 'h264,hevc,vp8,vp9,av1');
+          await safeSet('gpu-sw', 'yes');
+        }
       }
       await safeSet('demuxer-max-bytes', '67108864');
       await safeSet('demuxer-max-back-bytes', '16777216');
@@ -364,6 +418,24 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _player.stream.log.listen((log) {
         if (log.level == 'error' || log.level == 'fatal' || log.level == 'warn') {
           debugPrint('[mpv ${log.level}/${log.prefix}] ${log.text}');
+        }
+        if (Platform.isAndroid &&
+            !_useMediaCodecEmbed &&
+            !_voFallbackAttempted &&
+            (log.text.contains(
+                  'Error opening/initializing the selected video_out',
+                ) ||
+                log.text.contains(
+                  'Failed initializing any suitable GPU context',
+                ))) {
+          _voFallbackAttempted = true;
+          _forceMediaCodecEmbed = true;
+          debugPrint(
+            '[VideoPlayer] vo=gpu failed; falling back to vo=mediacodec_embed',
+          );
+          Future<void>.microtask(() {
+            if (mounted) _openCurrent(recreateAndroidPlayer: true);
+          });
         }
       }),
     );
@@ -597,7 +669,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       s.cancel();
     }
     _focusNode.dispose();
-    _player.dispose();
+    if (_playerReady) {
+      _player.dispose();
+    }
     if (Platform.isWindows) {
       if (_desktopFullscreen) SystemChannel.setFullscreen(false);
     } else {
@@ -1190,6 +1264,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   // ---------- Build ----------
   @override
   Widget build(BuildContext context) {
+    if (!_playerReady) {
+      return const Scaffold(
+        backgroundColor: Colors.black,
+        body: Center(
+          child: CircularProgressIndicator(
+            color: AppColors.accent,
+            strokeWidth: 3,
+          ),
+        ),
+      );
+    }
     final state = context.watch<AppState>();
     final cur = _current;
     final durSec = math.max(1.0, _duration.inMilliseconds / 1000.0);
