@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
@@ -37,7 +39,11 @@ class VideoPlayerScreen extends StatefulWidget {
 class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     with WidgetsBindingObserver {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+  final FocusNode _focusNode = FocusNode();
   late final AppState _appState;
+  bool _desktopFullscreen = false;
+  bool _muted = false;
+  double _desktopVolume = 100;
 
   late List<FileEntry> _queue;
   late int _index;
@@ -116,7 +122,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _queue = List<FileEntry>.from(widget.queue);
     _index = widget.initialIndex.clamp(0, math.max(0, _queue.length - 1));
 
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    if (Platform.isAndroid) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    }
 
     _player = Player(
       configuration: const PlayerConfiguration(
@@ -127,11 +135,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
     _configureNativeMpv();
     _bindStreams();
-    _initSystemLevels();
+    if (Platform.isAndroid) {
+      _initSystemLevels();
+    }
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _current != null) {
-        _openCurrent();
+      if (mounted) {
+        _focusNode.requestFocus();
+        if (_current != null) _openCurrent();
       }
     });
 
@@ -253,6 +264,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   void _maybeAutoRotate() {
+    if (!Platform.isAndroid) return;
     if (_autoRotatedForCurrent || _videoWidth <= 0 || _videoHeight <= 0) return;
     _autoRotatedForCurrent = true;
     final landscape = _videoWidth >= _videoHeight;
@@ -260,6 +272,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   void _applyOrientation(bool landscape) {
+    if (!Platform.isAndroid) return;
     _isLandscape = landscape;
     if (landscape) {
       SystemChrome.setPreferredOrientations([
@@ -275,7 +288,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   void _toggleOrientation() {
+    if (Platform.isWindows) {
+      _toggleDesktopFullscreen();
+      return;
+    }
     _applyOrientation(!_isLandscape);
+  }
+
+  Future<void> _toggleDesktopFullscreen() async {
+    final next = !_desktopFullscreen;
+    await SystemChannel.setFullscreen(next);
+    if (mounted) setState(() => _desktopFullscreen = next);
   }
 
   void _showResumeHint(double sec) {
@@ -320,11 +343,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _showResumeToast = false;
     });
 
-    final url = api.fullMediaUrl(cur.viewKey);
-    await _player.open(
-      Media(url, httpHeaders: api.authHeaders),
-      play: true,
-    );
+    if (state.isDesktopHost) {
+      final absPath = state.resolveLocalPath(cur.viewKey);
+      await _player.open(Media(absPath), play: true);
+    } else {
+      final url = api.fullMediaUrl(cur.viewKey);
+      await _player.open(
+        Media(url, httpHeaders: api.authHeaders),
+        play: true,
+      );
+    }
 
     // Poll hwdec badge shortly after playback starts
     Future.delayed(const Duration(milliseconds: 1800), () async {
@@ -394,16 +422,134 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     for (final s in _subs) {
       s.cancel();
     }
+    _focusNode.dispose();
     _player.dispose();
-    SystemChannel.resetBrightness();
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    SystemChrome.setPreferredOrientations([
-      DeviceOrientation.portraitUp,
-      DeviceOrientation.portraitDown,
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
-    ]);
+    if (Platform.isWindows) {
+      if (_desktopFullscreen) SystemChannel.setFullscreen(false);
+    } else {
+      SystemChannel.resetBrightness();
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+      SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+        DeviceOrientation.portraitDown,
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+    }
     super.dispose();
+  }
+
+  KeyEventResult _handleDesktopKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final shift = HardwareKeyboard.instance.isShiftPressed;
+    final step = shift ? 30 : _appState.seekStepSeconds;
+
+    if (key == LogicalKeyboardKey.space) {
+      _player.playOrPause();
+      setState(() {
+        _controlsVisible = true;
+        _hudIcon = _playing ? Icons.pause_rounded : Icons.play_arrow_rounded;
+        _hudText = _playing ? '暂停' : '播放';
+        _hudProgress = null;
+      });
+      _scheduleHideControls();
+      _scheduleHideHud();
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.arrowRight) {
+      final maxMs = _duration.inMilliseconds > 0
+          ? _duration.inMilliseconds
+          : _position.inMilliseconds + step * 1000;
+      final t = Duration(milliseconds: math.min(maxMs, _position.inMilliseconds + step * 1000));
+      _player.seek(t);
+      setState(() {
+        _hudIcon = Icons.fast_forward_rounded;
+        _hudText = '+${step}s · ${fmtDurationFromDuration(t)}';
+        _hudProgress = _duration.inMilliseconds > 0 ? t.inMilliseconds / _duration.inMilliseconds : null;
+      });
+      _scheduleHideHud();
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.arrowLeft) {
+      final t = Duration(milliseconds: math.max(0, _position.inMilliseconds - step * 1000));
+      _player.seek(t);
+      setState(() {
+        _hudIcon = Icons.fast_rewind_rounded;
+        _hudText = '-${step}s · ${fmtDurationFromDuration(t)}';
+        _hudProgress = _duration.inMilliseconds > 0 ? t.inMilliseconds / _duration.inMilliseconds : null;
+      });
+      _scheduleHideHud();
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.arrowUp) {
+      _adjustDesktopVolume(5);
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.arrowDown) {
+      _adjustDesktopVolume(-5);
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.keyM) {
+      _muted = !_muted;
+      _player.setVolume(_muted ? 0 : _desktopVolume);
+      setState(() {
+        _hudIcon = _muted ? Icons.volume_off_rounded : Icons.volume_up_rounded;
+        _hudText = _muted ? '已静音' : '音量 ${_desktopVolume.round()}%';
+        _hudProgress = _muted ? 0 : _desktopVolume / 100.0;
+      });
+      _scheduleHideHud();
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.keyF) {
+      _toggleDesktopFullscreen();
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.bracketRight) {
+      final next = (_playbackRate + 0.25).clamp(0.5, 3.0);
+      setState(() {
+        _playbackRate = next;
+        _hudIcon = Icons.speed_rounded;
+        _hudText = '倍速 ${next}x';
+        _hudProgress = null;
+      });
+      _player.setRate(next);
+      _scheduleHideHud();
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.bracketLeft) {
+      final next = (_playbackRate - 0.25).clamp(0.5, 3.0);
+      setState(() {
+        _playbackRate = next;
+        _hudIcon = Icons.speed_rounded;
+        _hudText = '倍速 ${next}x';
+        _hudProgress = null;
+      });
+      _player.setRate(next);
+      _scheduleHideHud();
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.keyN) {
+      if (_index + 1 < _queue.length) _playIndex(_index + 1);
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.keyP) {
+      if (_index > 0) _playIndex(_index - 1);
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.delete) {
+      if (!_appState.readOnlyMode) _deleteCurrentVideo();
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.escape) {
+      if (_desktopFullscreen) {
+        _toggleDesktopFullscreen();
+      } else {
+        Navigator.of(context).pop();
+      }
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _adjustDesktopVolume(double delta) {
+    _muted = false;
+    _desktopVolume = (_desktopVolume + delta).clamp(0, 100);
+    _player.setVolume(_desktopVolume);
+    setState(() {
+      _hudIcon = _desktopVolume <= 0 ? Icons.volume_off_rounded : Icons.volume_up_rounded;
+      _hudText = '音量 ${_desktopVolume.round()}%';
+      _hudProgress = _desktopVolume / 100.0;
+    });
+    _scheduleHideHud();
   }
 
   // ---------- Controls visibility ----------
@@ -732,12 +878,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   Future<void> _openExternalPlayer() async {
     final cur = _current;
-    final api = context.read<AppState>().api;
+    final state = context.read<AppState>();
+    final api = state.api;
     if (cur == null || api == null) return;
     await _syncProgressNow();
     await _player.pause();
-    final url = api.externalMediaUrl(cur.viewKey);
-    final ok = await SystemChannel.openExternal(url, guessVideoMimeType(cur.name));
+    final target = state.isDesktopHost
+        ? state.resolveLocalPath(cur.viewKey)
+        : api.externalMediaUrl(cur.viewKey);
+    final ok = await SystemChannel.openExternal(target, guessVideoMimeType(cur.name));
     if (!ok && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('未找到可用的外部视频播放器')),
@@ -803,14 +952,31 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         ? '${_videoHeight >= 2160 ? "4K" : "${math.min(_videoWidth, _videoHeight)}P"}${_hwdecLabel.isNotEmpty ? " $_hwdecLabel" : ""}'
         : _hwdecLabel;
 
-    return Scaffold(
+    return Focus(
+      focusNode: _focusNode,
+      autofocus: true,
+      onKeyEvent: _handleDesktopKey,
+      child: Scaffold(
       key: _scaffoldKey,
       backgroundColor: Colors.black,
       endDrawer: _buildEpisodeDrawer(state),
       body: LayoutBuilder(
         builder: (context, constraints) {
           final size = Size(constraints.maxWidth, constraints.maxHeight);
-          return Stack(
+          return Listener(
+            onPointerSignal: (event) {
+              if (Platform.isWindows && event is PointerScrollEvent) {
+                _adjustDesktopVolume(event.scrollDelta.dy < 0 ? 5 : -5);
+              }
+            },
+            child: MouseRegion(
+              onHover: (_) {
+                if (Platform.isWindows && !_controlsVisible) {
+                  setState(() => _controlsVisible = true);
+                }
+                if (Platform.isWindows) _scheduleHideControls();
+              },
+              child: Stack(
             fit: StackFit.expand,
             children: [
               // 1. Video surface with pinch zoom/pan transform
@@ -1200,11 +1366,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                   ),
                                 ),
                                 IconButton(
-                                  tooltip: '旋转屏幕',
+                                  tooltip: Platform.isWindows ? '全屏 (F)' : '旋转屏幕',
                                   icon: Icon(
-                                    _isLandscape
-                                        ? Icons.screen_lock_landscape_rounded
-                                        : Icons.screen_rotation_rounded,
+                                    Platform.isWindows
+                                        ? (_desktopFullscreen
+                                            ? Icons.fullscreen_exit_rounded
+                                            : Icons.fullscreen_rounded)
+                                        : (_isLandscape
+                                            ? Icons.screen_lock_landscape_rounded
+                                            : Icons.screen_rotation_rounded),
                                     color: Colors.white,
                                   ),
                                   onPressed: _toggleOrientation,
@@ -1219,9 +1389,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                 ),
               ],
             ],
+          ),
+          ),
           );
         },
       ),
+    ),
     );
   }
 

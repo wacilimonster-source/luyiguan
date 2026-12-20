@@ -70,11 +70,81 @@ class _SettingsTabState extends State<SettingsTab> {
     final stats = state.catalog?.stats;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('连接与设置')),
+      appBar: state.isDesktopHost ? null : AppBar(title: const Text('连接与设置')),
       body: ListView(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.all(14),
         children: [
-          // Active Server card
+          if (state.isDesktopHost)
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.folder_special_rounded, color: AppColors.green),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                '本地媒体库目录（PC 宿主模式）',
+                                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                              ),
+                              Text(
+                                state.mediaRoot,
+                                style: const TextStyle(color: AppColors.muted, fontSize: 12.5),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (stats != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        '已索引：${stats.cols} 合集 · ${stats.vids} 视频 · ${stats.imgs} 图片 · ${stats.sizeStr}',
+                        style: const TextStyle(color: AppColors.muted, fontSize: 12),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.icon(
+                          style: FilledButton.styleFrom(backgroundColor: AppColors.accent),
+                          onPressed: () async {
+                            final picked = await SystemChannel.pickFolderWindows(
+                              initialPath: state.mediaRoot,
+                            );
+                            if (picked != null && picked.isNotEmpty) {
+                              await state.setMediaRoot(picked);
+                            }
+                          },
+                          icon: const Icon(Icons.folder_open_rounded, size: 17),
+                          label: const Text('选择媒体库目录'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: state.isScanning ? null : () => state.rescanLibrary(),
+                          icon: const Icon(Icons.sync_rounded, size: 17),
+                          label: Text(state.isScanning ? '扫描中…' : '立即重新扫描'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: () => SystemChannel.openInExplorer(state.mediaRoot),
+                          icon: const Icon(Icons.launch_rounded, size: 17),
+                          label: const Text('打开目录'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else
+          // Active Server card (Android)
           Card(
             child: Padding(
               padding: const EdgeInsets.all(14),
@@ -228,28 +298,30 @@ class _SettingsTabState extends State<SettingsTab> {
             ),
           ),
 
-          const SizedBox(height: 16),
-          const _GroupTitle('私有缓存（不污染系统相册）'),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.cleaning_services_outlined, color: AppColors.muted),
-              title: const Text('缩略图与图片私有缓存'),
-              subtitle: Text(
-                '当前占用：${fmtSize(state.cacheSizeBytes)} · 已写入 .nomedia 防止相册扫描',
-                style: const TextStyle(color: AppColors.muted, fontSize: 12),
-              ),
-              trailing: TextButton(
-                onPressed: () async {
-                  await state.clearPrivateCache();
-                  if (!context.mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('已清空本地私有缓存')),
-                  );
-                },
-                child: const Text('清空'),
+          if (!state.isDesktopHost) ...[
+            const SizedBox(height: 16),
+            const _GroupTitle('私有缓存（不污染系统相册）'),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.cleaning_services_outlined, color: AppColors.muted),
+                title: const Text('缩略图与图片私有缓存'),
+                subtitle: Text(
+                  '当前占用：${fmtSize(state.cacheSizeBytes)} · 已写入 .nomedia 防止相册扫描',
+                  style: const TextStyle(color: AppColors.muted, fontSize: 12),
+                ),
+                trailing: TextButton(
+                  onPressed: () async {
+                    await state.clearPrivateCache();
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('已清空本地私有缓存')),
+                    );
+                  },
+                  child: const Text('清空'),
+                ),
               ),
             ),
-          ),
+          ],
 
           const SizedBox(height: 16),
           const _GroupTitle('关于与更新'),

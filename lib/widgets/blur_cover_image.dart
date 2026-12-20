@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:ui';
 
 import 'package:cached_network_image/cached_network_image.dart';
@@ -8,9 +9,11 @@ import '../services/private_cache_manager.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 
-/// Displays a network image from the private `.nomedia` cache with optional
-/// Gaussian blur. When blurred, **long-pressing** reveals the crisp image
-/// immediately and releasing restores blur.
+/// Displays a thumbnail or cover image with optional Gaussian blur.
+/// - On Android: uses `CachedNetworkImage` backed by the private `.nomedia` cache;
+///   long-pressing peeks at the clear image.
+/// - On Windows: uses Flutter's native `Image.network` (never invoking `sqflite`)
+///   and supports **hover-to-peek** as well as long-press peek.
 class BlurCoverImage extends StatefulWidget {
   final String relPath;
   final int thumbWidth;
@@ -49,16 +52,32 @@ class _BlurCoverImageState extends State<BlurCoverImage> {
     final url = api.smartThumbUrl(widget.relPath, width: widget.thumbWidth);
     final shouldBlur = widget.allowBlur && state.blurCovers && !_peeking;
 
-    Widget img = CachedNetworkImage(
-      imageUrl: url,
-      cacheManager: PrivateCacheManager.instance,
-      httpHeaders: api.authHeaders,
-      fit: widget.fit,
-      memCacheWidth: widget.thumbWidth,
-      fadeInDuration: const Duration(milliseconds: 140),
-      placeholder: (ctx, _) => Container(color: AppColors.panel),
-      errorWidget: (ctx, url, err) => _buildPlaceholder(),
-    );
+    Widget img;
+    if (Platform.isWindows) {
+      img = Image.network(
+        url,
+        headers: api.authHeaders,
+        fit: widget.fit,
+        cacheWidth: widget.thumbWidth,
+        gaplessPlayback: true,
+        errorBuilder: (ctx, err, st) => _buildPlaceholder(),
+        frameBuilder: (ctx, child, frame, wasSync) {
+          if (wasSync || frame != null) return child;
+          return Container(color: AppColors.panel);
+        },
+      );
+    } else {
+      img = CachedNetworkImage(
+        imageUrl: url,
+        cacheManager: PrivateCacheManager.instance,
+        httpHeaders: api.authHeaders,
+        fit: widget.fit,
+        memCacheWidth: widget.thumbWidth,
+        fadeInDuration: const Duration(milliseconds: 140),
+        placeholder: (ctx, _) => Container(color: AppColors.panel),
+        errorWidget: (ctx, url, err) => _buildPlaceholder(),
+      );
+    }
 
     if (shouldBlur) {
       img = ClipRect(
@@ -75,7 +94,7 @@ class _BlurCoverImageState extends State<BlurCoverImage> {
         img,
         if (shouldBlur)
           Container(color: Colors.black.withValues(alpha: 0.16)),
-        if (_peeking && widget.allowBlur && state.blurCovers)
+        if (_peeking && widget.allowBlur && state.blurCovers && !Platform.isWindows)
           Positioned(
             top: 6,
             left: 6,
@@ -98,21 +117,25 @@ class _BlurCoverImageState extends State<BlurCoverImage> {
       content = GestureDetector(
         behavior: HitTestBehavior.translucent,
         onLongPressStart: (_) {
-          if (state.blurCovers && mounted) {
-            setState(() => _peeking = true);
-          }
+          if (state.blurCovers && mounted) setState(() => _peeking = true);
         },
         onLongPressEnd: (_) {
-          if (_peeking && mounted) {
-            setState(() => _peeking = false);
-          }
+          if (_peeking && mounted) setState(() => _peeking = false);
         },
         onLongPressCancel: () {
-          if (_peeking && mounted) {
-            setState(() => _peeking = false);
-          }
+          if (_peeking && mounted) setState(() => _peeking = false);
         },
-        child: content,
+        child: Platform.isWindows
+            ? MouseRegion(
+                onEnter: (_) {
+                  if (state.blurCovers && mounted) setState(() => _peeking = true);
+                },
+                onExit: (_) {
+                  if (_peeking && mounted) setState(() => _peeking = false);
+                },
+                child: content,
+              )
+            : content,
       );
     }
 

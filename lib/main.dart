@@ -1,8 +1,11 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:provider/provider.dart';
 
 import 'screens/connect_screen.dart';
+import 'screens/desktop_shell.dart';
 import 'screens/main_shell.dart';
 import 'state/app_state.dart';
 import 'theme/app_theme.dart';
@@ -42,6 +45,9 @@ class AVPocketApp extends StatelessWidget {
                 ),
               ),
             );
+          }
+          if (Platform.isWindows) {
+            return const DesktopShell();
           }
           if (state.activeProfile == null) {
             return const ConnectScreen();

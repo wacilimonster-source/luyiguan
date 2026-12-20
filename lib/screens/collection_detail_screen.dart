@@ -1,8 +1,11 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../models/catalog_models.dart';
+import '../services/system_channel.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../utils/formatters.dart';
@@ -261,6 +264,8 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(content: Text('已复制 PC 路径：${node.winPath}')),
                 );
+              } else if (v == 'explorer') {
+                SystemChannel.openInExplorer(state.resolveLocalPath(node.relPath));
               } else if (v == 'sync') {
                 _syncDir(node);
               } else if (v == 'rename') {
@@ -270,6 +275,8 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
               }
             },
             itemBuilder: (_) => [
+              if (state.isDesktopHost)
+                const PopupMenuItem(value: 'explorer', child: Text('在资源管理器中打开')),
               const PopupMenuItem(value: 'sync', child: Text('同步目录明细')),
               const PopupMenuItem(value: 'copy', child: Text('复制 PC 路径')),
               if (!state.readOnlyMode) ...[
@@ -465,12 +472,19 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
               SliverPadding(
                 padding: const EdgeInsets.symmetric(horizontal: 12),
                 sliver: SliverGrid(
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 2,
-                    crossAxisSpacing: 10,
-                    mainAxisSpacing: 10,
-                    childAspectRatio: 0.78,
-                  ),
+                  gridDelegate: Platform.isWindows
+                      ? SliverGridDelegateWithMaxCrossAxisExtent(
+                          maxCrossAxisExtent: state.desktopCardExtent,
+                          crossAxisSpacing: 12,
+                          mainAxisSpacing: 12,
+                          childAspectRatio: 0.78,
+                        )
+                      : const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 2,
+                          crossAxisSpacing: 10,
+                          mainAxisSpacing: 10,
+                          childAspectRatio: 0.78,
+                        ),
                   delegate: SliverChildBuilderDelegate(
                     (ctx, i) {
                       final kid = node.children[i];
@@ -848,12 +862,19 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
       return GridView.builder(
         shrinkWrap: true,
         physics: const NeverScrollableScrollPhysics(),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 2,
-          crossAxisSpacing: 8,
-          mainAxisSpacing: 8,
-          childAspectRatio: 0.78,
-        ),
+        gridDelegate: Platform.isWindows
+            ? SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: state.desktopCardExtent,
+                crossAxisSpacing: 10,
+                mainAxisSpacing: 10,
+                childAspectRatio: 0.78,
+              )
+            : const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 2,
+                crossAxisSpacing: 8,
+                mainAxisSpacing: 8,
+                childAspectRatio: 0.78,
+              ),
         itemCount: files.length,
         itemBuilder: (ctx, i) => _buildFileGridCard(files[i], allContextFiles, state),
       );
@@ -874,7 +895,12 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
     final viewed = rec?.hasViewed == true;
     final hasProgress = rec?.hasResumeProgress == true;
 
-    return InkWell(
+    return GestureDetector(
+      onSecondaryTapDown: (d) {
+        if (!Platform.isWindows) return;
+        _showFileActions(entry, contextFiles, state);
+      },
+      child: InkWell(
       borderRadius: BorderRadius.circular(10),
       onTap: () => _openFile(entry, contextFiles),
       onLongPress: () => _showFileActions(entry, contextFiles, state),
@@ -1001,6 +1027,7 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
           ],
         ),
       ),
+    ),
     );
   }
 
@@ -1124,6 +1151,15 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
                 _openFile(entry, contextFiles);
               },
             ),
+            if (state.isDesktopHost)
+              ListTile(
+                leading: const Icon(Icons.folder_open_rounded, color: AppColors.accent),
+                title: const Text('在资源管理器中定位'),
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  SystemChannel.revealInExplorer(state.resolveLocalPath(entry.viewKey));
+                },
+              ),
             ListTile(
               leading: Icon(
                 state.isFavoriteFile(entry.viewKey) ? Icons.star_rounded : Icons.star_border_rounded,

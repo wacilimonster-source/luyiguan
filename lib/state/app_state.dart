@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -6,6 +7,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/catalog_models.dart';
 import '../models/server_profile.dart';
+import '../server/embedded_lan_server.dart';
+import '../server/local_library_scanner.dart';
+import '../server/local_media_store.dart';
+import '../server/local_thumb_service.dart';
 import '../services/api_client.dart';
 import '../services/private_cache_manager.dart';
 import '../utils/media_sort.dart';
@@ -17,17 +22,41 @@ class AppState extends ChangeNotifier {
   static const _kReadOnly = 'avp.read_only';
   static const _kHomeTwoCols = 'avp.home_two_cols';
   static const _kDetailGrid = 'avp.detail_grid';
+  static const _kDesktopCardExtent = 'avp.desktop_card_extent';
   static const _kSeekStep = 'avp.seek_step';
   static const _kLongPressSpeed = 'avp.long_press_speed';
   static const _kAutoPlayNext = 'avp.auto_play_next';
   static const _kActiveGroup = 'avp.active_group';
   static const _kSortMode = 'avp.sort_mode';
   static const _kEtagPrefix = 'avp.etag.';
+  static const _kMediaRoot = 'avp.desktop.media_root';
+  static const _kLanPort = 'avp.desktop.lan_port';
+  static const _kLanEnabled = 'avp.desktop.lan_enabled';
 
   SharedPreferences? _prefs;
   bool initialized = false;
 
-  // Connection & profiles
+  bool get isDesktopHost => Platform.isWindows;
+
+  // Windows embedded host state
+  String mediaRoot = '';
+  int lanPort = EmbeddedLanServer.defaultHttpPort;
+  bool lanServerEnabled = true;
+  bool isScanning = false;
+  List<String> lanIps = [];
+  LocalMediaStore? _localStore;
+  LocalThumbService? _thumbService;
+  EmbeddedLanServer? _lanServer;
+
+  bool get isLanServerRunning => _lanServer?.isRunning == true;
+  String get pairingPin => _localStore?.pin ?? '';
+  String get serverId => _localStore?.serverId ?? '';
+  bool get hasLocalApk =>
+      _localStore != null && File(_localStore!.apkPath).existsSync();
+  String get localApkPath => _localStore?.apkPath ?? '';
+  List<PairedDeviceInfo> get pairedDevices => _localStore?.listDevices() ?? const [];
+
+  // Connection & profiles (Android client + internal localhost client on Windows)
   List<ServerProfile> profiles = [];
   ServerProfile? activeProfile;
   ApiClient? _api;
@@ -47,12 +76,13 @@ class AppState extends ChangeNotifier {
   bool readOnlyMode = false;
   bool homeTwoColumns = true;
   bool detailGridMode = true;
+  double desktopCardExtent = 240; // 180 compact, 240 standard, 320 large
   int seekStepSeconds = 10;
   double longPressSpeed = 2.0;
   bool autoPlayNext = true;
   String activeGroup = 'all';
   String sortMode = 'size';
-  String activeBranchFilter = ''; // intermediate dir from drawer
+  String activeBranchFilter = '';
 
   // Private cache stats
   int cacheSizeBytes = 0;
@@ -64,12 +94,23 @@ class AppState extends ChangeNotifier {
     readOnlyMode = _prefs?.getBool(_kReadOnly) ?? false;
     homeTwoColumns = _prefs?.getBool(_kHomeTwoCols) ?? true;
     detailGridMode = _prefs?.getBool(_kDetailGrid) ?? true;
+    desktopCardExtent = _prefs?.getDouble(_kDesktopCardExtent) ?? 240;
     seekStepSeconds = _prefs?.getInt(_kSeekStep) ?? 10;
     longPressSpeed = _prefs?.getDouble(_kLongPressSpeed) ?? 2.0;
     autoPlayNext = _prefs?.getBool(_kAutoPlayNext) ?? true;
     activeGroup = _prefs?.getString(_kActiveGroup) ?? 'all';
     sortMode = _prefs?.getString(_kSortMode) ?? 'size';
+    lanPort = _prefs?.getInt(_kLanPort) ?? EmbeddedLanServer.defaultHttpPort;
+    lanServerEnabled = _prefs?.getBool(_kLanEnabled) ?? true;
 
+    if (isDesktopHost) {
+      await _initDesktopHost();
+      initialized = true;
+      notifyListeners();
+      return;
+    }
+
+    // Android remote client init
     final rawProfiles = _prefs?.getString(_kProfiles);
     if (rawProfiles != null && rawProfiles.isNotEmpty) {
       try {
@@ -93,7 +134,6 @@ class AppState extends ChangeNotifier {
     initialized = true;
     notifyListeners();
 
-    // Ensure .nomedia private cache directory exists immediately
     await PrivateCacheManager.ensureCacheDir();
     refreshCacheSize();
 
@@ -107,6 +147,171 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  String _detectDefaultMediaRoot() {
+    final saved = _prefs?.getString(_kMediaRoot);
+    if (saved != null && saved.isNotEmpty && Directory(saved).existsSync()) {
+      return saved;
+    }
+    // Auto-detect exe parent/grandparent if placed inside <root>\_工具\AV_Pocket_PC\
+    try {
+      final exeDir = File(Platform.resolvedExecutable).parent;
+      final p1 = exeDir.parent;
+      final p2 = p1.parent;
+      if (Directory('${p2.path}${Platform.pathSeparator}_工具').existsSync()) {
+        return p2.path;
+      }
+      if (Directory('${p1.path}${Platform.pathSeparator}_工具').existsSync()) {
+        return p1.path;
+      }
+    } catch (_) {}
+    if (Directory(r'F:\AV').existsSync()) return r'F:\AV';
+    return Directory.current.path;
+  }
+
+  Future<void> _initDesktopHost() async {
+    mediaRoot = _detectDefaultMediaRoot();
+    _prefs?.setString(_kMediaRoot, mediaRoot);
+    lanIps = await EmbeddedLanServer.getLanIps();
+
+    _localStore = await LocalMediaStore.open(mediaRoot);
+    _thumbService = await LocalThumbService.create();
+
+    _loadLocalStoreIntoState();
+
+    // Point internal ApiClient to localhost embedded server (auth exempt)
+    activeProfile = ServerProfile(
+      id: 'local_host',
+      name: Platform.localHostname,
+      host: '127.0.0.1',
+      port: lanPort,
+      token: '',
+      serverId: _localStore!.serverId,
+    );
+    _api?.dispose();
+    _api = ApiClient(activeProfile!);
+
+    _lanServer = EmbeddedLanServer(
+      mediaRoot: mediaRoot,
+      store: _localStore!,
+      thumbs: _thumbService!,
+      httpPort: lanPort,
+      onDataChanged: _onServerDataMutated,
+    );
+
+    // Load cached catalog instantly for snappy startup
+    final cached = await LocalLibraryScanner.loadCached(_localStore!.catalogCachePath);
+    if (cached != null) {
+      catalog = cached;
+    }
+
+    if (lanServerEnabled) {
+      try {
+        await _lanServer!.start();
+        isOnline = true;
+      } catch (e) {
+        lastError = '局域网服务启动失败（端口 $lanPort 可能被占用）：$e';
+      }
+    }
+
+    // Trigger live filesystem scan in background Isolate (replaces 目录总览.html)
+    Future.microtask(() => rescanLibrary(silent: cached != null));
+  }
+
+  void _onServerDataMutated() {
+    if (!isDesktopHost) return;
+    _loadLocalStoreIntoState();
+    final srvRaw = _lanServer?.catalogRaw;
+    if (srvRaw != null) {
+      catalog = CatalogData.fromJson(srvRaw);
+    }
+    notifyListeners();
+  }
+
+  void _loadLocalStoreIntoState() {
+    final st = _localStore;
+    if (st == null) return;
+    final rawViews = st.getAllViews();
+    final parsedViews = <String, ViewRecord>{};
+    rawViews.forEach((k, v) {
+      if (v is Map) {
+        parsedViews[k] = ViewRecord.fromJson(Map<String, dynamic>.from(v));
+      }
+    });
+    views = parsedViews;
+    favorites = FavoritesState.fromJson(st.getAllFavorites());
+  }
+
+  // ---------- Desktop Host Actions ----------
+  String resolveLocalPath(String relPath) {
+    final normRoot = mediaRoot.replaceAll(RegExp(r'[\\/]+$'), '');
+    final rel = relPath.replaceAll('/', Platform.pathSeparator).replaceFirst(RegExp(r'^[\\/]+'), '');
+    return '$normRoot${Platform.pathSeparator}$rel';
+  }
+
+  Future<void> rescanLibrary({bool silent = false}) async {
+    if (!isDesktopHost || _localStore == null) return;
+    if (isScanning) return;
+    isScanning = true;
+    if (!silent) notifyListeners();
+    try {
+      final raw = await LocalLibraryScanner.scanToRawJson(mediaRoot);
+      await LocalLibraryScanner.saveCache(_localStore!.catalogCachePath, raw);
+      _lanServer?.updateCatalog(raw);
+      catalog = CatalogData.fromJson(raw);
+      _loadLocalStoreIntoState();
+      lanIps = await EmbeddedLanServer.getLanIps();
+      lastError = null;
+      isOnline = true;
+    } catch (e) {
+      lastError = '扫描媒体库失败：$e';
+    } finally {
+      isScanning = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> setMediaRoot(String newRoot) async {
+    if (!isDesktopHost) return;
+    if (!Directory(newRoot).existsSync()) return;
+    mediaRoot = newRoot;
+    await _prefs?.setString(_kMediaRoot, newRoot);
+    await _lanServer?.stop();
+    catalog = null;
+    await _initDesktopHost();
+    notifyListeners();
+  }
+
+  Future<void> toggleLanServer(bool enable) async {
+    if (!isDesktopHost || _lanServer == null) return;
+    lanServerEnabled = enable;
+    await _prefs?.setBool(_kLanEnabled, enable);
+    if (enable) {
+      try {
+        await _lanServer!.start();
+        lanIps = await EmbeddedLanServer.getLanIps();
+        lastError = null;
+      } catch (e) {
+        lastError = '启动局域网服务失败：$e';
+      }
+    } else {
+      await _lanServer!.stop();
+    }
+    notifyListeners();
+  }
+
+  String resetPairingPin() {
+    if (_localStore == null) return '';
+    final next = _localStore!.resetPin();
+    notifyListeners();
+    return next;
+  }
+
+  void revokeDevice(String id) {
+    _localStore?.revokeDevice(id);
+    notifyListeners();
+  }
+
+  // ---------- Android Profile Management ----------
   Future<void> _saveProfiles() async {
     await _prefs?.setString(
       _kProfiles,
@@ -190,8 +395,12 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  // ---------- Refreshing data from server ----------
+  // ---------- Refreshing data ----------
   Future<void> refreshAll({bool forceCatalog = false}) async {
+    if (isDesktopHost) {
+      await rescanLibrary();
+      return;
+    }
     final client = _api;
     final profile = activeProfile;
     if (client == null || profile == null) return;
@@ -229,9 +438,9 @@ class AppState extends ChangeNotifier {
         isOnline = false;
         lastError = e.message;
       }
-    } catch (e) {
+    } catch (_) {
       isOnline = false;
-      lastError = '无法连接电脑服务，请确认助手已启动且在同一局域网';
+      lastError = '无法连接电脑服务，请确认 PC 端 AV Pocket 已启动且在同一局域网';
     } finally {
       isLoading = false;
       notifyListeners();
@@ -239,6 +448,11 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> refreshViewsAndFavorites() async {
+    if (isDesktopHost) {
+      _loadLocalStoreIntoState();
+      notifyListeners();
+      return;
+    }
     final client = _api;
     if (client == null) return;
     try {
@@ -285,6 +499,12 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setDesktopCardExtent(double v) {
+    desktopCardExtent = v;
+    _prefs?.setDouble(_kDesktopCardExtent, v);
+    notifyListeners();
+  }
+
   void setSeekStepSeconds(int s) {
     seekStepSeconds = s;
     _prefs?.setInt(_kSeekStep, s);
@@ -322,11 +542,17 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> refreshCacheSize() async {
+    if (isDesktopHost) {
+      cacheSizeBytes = 0;
+      notifyListeners();
+      return;
+    }
     cacheSizeBytes = await PrivateCacheManager.getCacheSizeBytes();
     notifyListeners();
   }
 
   Future<void> clearPrivateCache() async {
+    if (isDesktopHost) return;
     await PrivateCacheManager.clearAllCache();
     await refreshCacheSize();
   }
@@ -335,6 +561,12 @@ class AppState extends ChangeNotifier {
   ViewRecord? viewFor(String viewKey) => views[viewKey];
 
   Future<void> markViewed(String viewKey) async {
+    if (isDesktopHost && _localStore != null) {
+      final rec = _localStore!.recordView(viewKey);
+      views[viewKey] = ViewRecord.fromJson(rec);
+      notifyListeners();
+      return;
+    }
     final now = DateTime.now().millisecondsSinceEpoch;
     final prev = views[viewKey];
     views[viewKey] = (prev ?? const ViewRecord()).copyWith(
@@ -358,6 +590,17 @@ class AppState extends ChangeNotifier {
     required double durationSec,
     bool markViewed = false,
   }) async {
+    if (isDesktopHost && _localStore != null) {
+      final rec = _localStore!.recordProgress(
+        viewKey,
+        positionSec: positionSec,
+        durationSec: durationSec,
+        markViewed: markViewed,
+      );
+      views[viewKey] = ViewRecord.fromJson(rec);
+      notifyListeners();
+      return;
+    }
     final now = DateTime.now().millisecondsSinceEpoch;
     final effectivePos = (durationSec > 0 && positionSec / durationSec >= 0.95)
         ? 0.0
@@ -390,6 +633,12 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> deleteViewHistory(String key, {bool clearProgressOnly = false}) async {
+    if (isDesktopHost && _localStore != null) {
+      _localStore!.deleteViewEntry(key, clearProgressOnly: clearProgressOnly);
+      _loadLocalStoreIntoState();
+      notifyListeners();
+      return;
+    }
     if (clearProgressOnly) {
       final prev = views[key];
       if (prev != null) {
@@ -412,9 +661,15 @@ class AppState extends ChangeNotifier {
   bool isFavoriteFile(String viewKey) => favorites.files.contains(viewKey);
   bool isWatchLater(String viewKey) => favorites.watchLater.contains(viewKey);
 
-  Future<bool> toggleFavorite(String bucket, String key) async {
+  Future<bool> toggleFavorite(String bucket, String key, {String action = 'toggle'}) async {
+    if (isDesktopHost && _localStore != null) {
+      final res = _localStore!.updateFavorite(action, bucket, key);
+      favorites = FavoritesState.fromJson(res.favorites);
+      notifyListeners();
+      return res.active;
+    }
     final res = await _api?.updateFavorite(
-      action: 'toggle',
+      action: action,
       bucket: bucket,
       key: key,
     );
@@ -476,6 +731,30 @@ class AppState extends ChangeNotifier {
     return list;
   }
 
+  List<FileEntry> getAllVideos() {
+    final cat = catalog;
+    if (cat == null) return const [];
+    final out = <FileEntry>[];
+    for (final col in cat.data) {
+      for (final f in col.files) {
+        if (f.isVideo) out.add(f);
+      }
+      for (final kid in col.children) {
+        for (final f in kid.files) {
+          if (f.isVideo) out.add(f);
+        }
+      }
+    }
+    return out;
+  }
+
+  List<CollectionNode> getAllImageCollections() {
+    final cat = catalog;
+    if (cat == null) return const [];
+    return cat.data.where((c) => c.imgs > 0 || c.galleryImages.isNotEmpty).toList()
+      ..sort((a, b) => b.imgs.compareTo(a.imgs));
+  }
+
   int _collectionComparator(CollectionNode a, CollectionNode b) {
     switch (sortMode) {
       case 'vids':
@@ -525,6 +804,7 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _lanServer?.stop();
     _api?.dispose();
     super.dispose();
   }

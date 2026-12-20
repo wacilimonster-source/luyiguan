@@ -1,7 +1,10 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../models/catalog_models.dart';
+import '../services/system_channel.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/blur_cover_image.dart';
@@ -12,7 +15,12 @@ import 'search_screen.dart';
 
 class LibraryTab extends StatelessWidget {
   final VoidCallback onOpenDrawer;
-  const LibraryTab({super.key, required this.onOpenDrawer});
+  final bool desktopMode;
+  const LibraryTab({
+    super.key,
+    required this.onOpenDrawer,
+    this.desktopMode = false,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -22,7 +30,9 @@ class LibraryTab extends StatelessWidget {
     final items = state.getFilteredHomeCollections();
 
     return Scaffold(
-      appBar: AppBar(
+      appBar: desktopMode
+          ? null
+          : AppBar(
         leading: IconButton(
           tooltip: '目录树',
           icon: const Icon(Icons.menu_rounded),
@@ -202,13 +212,20 @@ class LibraryTab extends StatelessWidget {
                         )
                       : state.homeTwoColumns
                           ? GridView.builder(
-                              padding: const EdgeInsets.fromLTRB(10, 8, 10, 20),
-                              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                                crossAxisCount: 2,
-                                crossAxisSpacing: 10,
-                                mainAxisSpacing: 10,
-                                childAspectRatio: 0.72,
-                              ),
+                              padding: const EdgeInsets.fromLTRB(12, 8, 12, 20),
+                              gridDelegate: desktopMode
+                                  ? SliverGridDelegateWithMaxCrossAxisExtent(
+                                      maxCrossAxisExtent: state.desktopCardExtent,
+                                      crossAxisSpacing: 12,
+                                      mainAxisSpacing: 12,
+                                      childAspectRatio: 0.72,
+                                    )
+                                  : const SliverGridDelegateWithFixedCrossAxisCount(
+                                      crossAxisCount: 2,
+                                      crossAxisSpacing: 10,
+                                      mainAxisSpacing: 10,
+                                      childAspectRatio: 0.72,
+                                    ),
                               itemCount: items.length,
                               itemBuilder: (ctx, i) => _buildGridCard(context, items[i], state),
                             )
@@ -243,7 +260,12 @@ class LibraryTab extends StatelessWidget {
 
   Widget _buildGridCard(BuildContext context, CollectionNode item, AppState state) {
     final isFav = state.isFavoriteCollection(item.relPath);
-    return InkWell(
+    return GestureDetector(
+      onSecondaryTapDown: (d) {
+        if (!Platform.isWindows) return;
+        _showDesktopCollectionMenu(context, d.globalPosition, item, state);
+      },
+      child: InkWell(
       borderRadius: BorderRadius.circular(12),
       onTap: () => Navigator.of(context).push(
         MaterialPageRoute(
@@ -315,7 +337,66 @@ class LibraryTab extends StatelessWidget {
           ],
         ),
       ),
+    ),
     );
+  }
+
+  Future<void> _showDesktopCollectionMenu(
+    BuildContext context,
+    Offset globalPos,
+    CollectionNode item,
+    AppState state,
+  ) async {
+    final chosen = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromLTRB(globalPos.dx, globalPos.dy, globalPos.dx, globalPos.dy),
+      items: [
+        const PopupMenuItem(value: 'open', child: Text('打开合集')),
+        const PopupMenuItem(value: 'explorer', child: Text('在资源管理器中打开')),
+        PopupMenuItem(
+          value: 'fav',
+          child: Text(state.isFavoriteCollection(item.relPath) ? '取消收藏' : '收藏合集'),
+        ),
+        if (!state.readOnlyMode) ...[
+          const PopupMenuItem(value: 'rename', child: Text('重命名合集')),
+          const PopupMenuItem(
+            value: 'delete',
+            child: Text('删除整个合集', style: TextStyle(color: AppColors.danger)),
+          ),
+        ],
+      ],
+    );
+    if (chosen == null || !context.mounted) return;
+    if (chosen == 'open') {
+      Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => CollectionDetailScreen(relPath: item.relPath)),
+      );
+    } else if (chosen == 'explorer') {
+      SystemChannel.openInExplorer(state.resolveLocalPath(item.relPath));
+    } else if (chosen == 'fav') {
+      state.toggleFavorite('collections', item.relPath);
+    } else if (chosen == 'rename') {
+      final next = await showRenameFolderDialog(
+        context,
+        currentName: item.name,
+        currentPath: item.relPath,
+      );
+      if (next != null && context.mounted) {
+        await state.renameFolder(item.relPath, next);
+      }
+    } else if (chosen == 'delete') {
+      final res = await showDeleteConfirmDialog(
+        context,
+        title: '删除整个合集文件夹',
+        targetName: item.name,
+        pathText: item.relPath,
+        sizeBytes: item.size,
+        isDir: true,
+      );
+      if (res.confirmed && context.mounted) {
+        await state.deleteMediaOrDir(item.relPath, permanent: res.permanent);
+      }
+    }
   }
 
   Widget _buildListCard(BuildContext context, CollectionNode item, AppState state) {

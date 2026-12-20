@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 
 class SystemChannel {
@@ -95,5 +97,70 @@ class SystemChannel {
     try {
       await _ch.invokeMethod('releaseMulticastLock');
     } catch (_) {}
+  }
+
+  static Future<bool> setFullscreen(bool value) async {
+    if (!Platform.isWindows) return false;
+    try {
+      final res = await _ch.invokeMethod<bool>('setFullscreen', {'value': value});
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> isFullscreen() async {
+    if (!Platform.isWindows) return false;
+    try {
+      final res = await _ch.invokeMethod<bool>('isFullscreen');
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> revealInExplorer(String path) async {
+    if (!Platform.isWindows) return false;
+    try {
+      final res = await _ch.invokeMethod<bool>('revealInExplorer', {'path': path});
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> openInExplorer(String path) async {
+    if (!Platform.isWindows) return false;
+    try {
+      final res = await _ch.invokeMethod<bool>('openInExplorer', {'path': path});
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<String?> pickFolderWindows({String initialPath = ''}) async {
+    if (!Platform.isWindows) return null;
+    try {
+      final escaped = initialPath.replaceAll("'", "''");
+      final script =
+          "Add-Type -AssemblyName System.Windows.Forms; "
+          "\$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+          "\$d.Description = '选择 AV Pocket 媒体库根目录'; "
+          "${escaped.isNotEmpty ? "\$d.SelectedPath = '$escaped'; " : ''}"
+          "if (\$d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
+          "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+          "Write-Output \$d.SelectedPath }";
+      final res = await Process.run(
+        'powershell',
+        ['-NoProfile', '-STA', '-Command', script],
+        runInShell: false,
+      );
+      if (res.exitCode == 0) {
+        final out = res.stdout.toString().trim();
+        if (out.isNotEmpty) return out;
+      }
+    } catch (_) {}
+    return null;
   }
 }

@@ -1,8 +1,13 @@
+import 'dart:io';
+
 import 'package:av_pocket/models/catalog_models.dart';
 import 'package:av_pocket/models/server_profile.dart';
+import 'package:av_pocket/server/local_library_scanner.dart';
+import 'package:av_pocket/server/local_media_store.dart';
 import 'package:av_pocket/services/update_service.dart';
 import 'package:av_pocket/utils/formatters.dart';
 import 'package:av_pocket/utils/media_sort.dart';
+import 'package:av_pocket/widgets/qr_code_widget.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -165,6 +170,76 @@ void main() {
       expect(info.assetSize, 12345678);
       expect(info.downloadUrl, contains('AV_Pocket-v1.2.3.apk'));
       expect(info.releaseNotes, 'New player improvements');
+    });
+  });
+
+  group('Pure-Dart PC Engine', () {
+    test('QrCodeEncoder places ISO/IEC 18004 MSB-first format bits accurately', () {
+      final fmt0 = QrCodeEncoder.bchFormat(0);
+      expect(fmt0, 0x5412);
+      final expected = fmt0.toRadixString(2).padLeft(15, '0');
+      const size = 21;
+      final mat = List.generate(size, (_) => List<int>.filled(size, 0));
+      QrCodeEncoder.applyFormat(mat, size, 0);
+      final copy1 = [
+        for (var i = 0; i < 6; i++) mat[8][i],
+        mat[8][7],
+        mat[8][8],
+        mat[7][8],
+        for (var i = 0; i < 6; i++) mat[5 - i][8],
+      ].join();
+      final copy2 = [
+        for (var i = 0; i < 7; i++) mat[size - 1 - i][8],
+        for (var i = 0; i < 8; i++) mat[8][size - 8 + i],
+      ].join();
+      expect(copy1, expected);
+      expect(copy2, expected);
+      expect(mat[size - 8][8], 1);
+
+      final qr = QrCodeEncoder.encode('avpocket://pair?host=192.168.1.100&port=8765&pin=123456');
+      expect(qr.length >= 21 && (qr.length - 17) % 4 == 0, isTrue);
+    });
+
+    test('LocalLibraryScanner scans dynamic groups, covers, and files', () async {
+      final tmp = await Directory.systemTemp.createTemp('avp_scan_test_');
+      try {
+        final colDir = Directory('${tmp.path}/01_JAV番号/DemoCol');
+        final prevDir = Directory('${colDir.path}/_预览图集');
+        await prevDir.create(recursive: true);
+        await File('${prevDir.path}/_cover.jpg').writeAsBytes([1, 2, 3]);
+        await File('${colDir.path}/video1.mp4').writeAsBytes(List.filled(100, 7));
+
+        final raw = await LocalLibraryScanner.scanToRawJson(tmp.path);
+        final cat = CatalogData.fromJson(raw);
+        expect(cat.stats.cols, 1);
+        expect(cat.stats.vids, 1);
+        expect(cat.data.first.name, 'DemoCol');
+        expect(cat.data.first.coverRelPath, '01_JAV番号/DemoCol/_预览图集/_cover.jpg');
+      } finally {
+        await tmp.delete(recursive: true);
+      }
+    });
+
+    test('LocalMediaStore preserves progress on recordView and handles favorites/auth', () async {
+      final tmp = await Directory.systemTemp.createTemp('avp_store_test_');
+      try {
+        final store = await LocalMediaStore.open(tmp.path, overrideDataDir: tmp.path);
+        expect(store.pin.length, 6);
+        expect(store.verifyPin(store.pin), isTrue);
+        final tok = store.issueToken('TestPhone');
+        expect(store.verifyToken(tok), isTrue);
+
+        store.recordProgress('a/v.mp4', positionSec: 90, durationSec: 300, markViewed: true);
+        final vrec = store.recordView('a/v.mp4');
+        expect(vrec['position_sec'], 90);
+        expect(vrec['view_count'], 2);
+
+        final fRes = store.updateFavorite('toggle', 'watch_later', 'a/v.mp4');
+        expect(fRes.active, isTrue);
+        expect((fRes.favorites['watch_later'] as List), contains('a/v.mp4'));
+      } finally {
+        await tmp.delete(recursive: true);
+      }
     });
   });
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
@@ -9,6 +10,7 @@ import '../services/private_cache_manager.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../utils/formatters.dart';
+import '../utils/media_sort.dart';
 import '../widgets/confirm_dialogs.dart';
 
 class ImageViewerScreen extends StatefulWidget {
@@ -33,6 +35,7 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
   late List<String> _paths;
   late PageController _pageCtrl;
   late int _index;
+  final FocusNode _focusNode = FocusNode();
   bool _chromeVisible = true;
   bool _showFilmstrip = false;
   int _slideshowSec = 0; // 0 = off, else 2/3/5
@@ -44,16 +47,54 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
     _paths = List<String>.from(widget.relPaths);
     _index = widget.initialIndex.clamp(0, _paths.isEmpty ? 0 : _paths.length - 1);
     _pageCtrl = PageController(initialPage: _index);
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _recordCurrentView());
+    if (Platform.isAndroid) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _recordCurrentView();
+      if (mounted) _focusNode.requestFocus();
+    });
   }
 
   @override
   void dispose() {
     _slideshowTimer?.cancel();
+    _focusNode.dispose();
     _pageCtrl.dispose();
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    if (Platform.isAndroid) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
     super.dispose();
+  }
+
+  void _stepPage(int delta) {
+    if (_paths.isEmpty) return;
+    final next = (_index + delta).clamp(0, _paths.length - 1);
+    if (next == _index) return;
+    _pageCtrl.animateToPage(
+      next,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOut,
+    );
+  }
+
+  KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      _stepPage(-1);
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.arrowRight) {
+      _stepPage(1);
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.space) {
+      _cycleSlideshow();
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.escape) {
+      Navigator.of(context).pop();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   void _recordCurrentView() {
@@ -126,7 +167,11 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
     final api = state.api;
     final curRel = _paths.isNotEmpty ? _paths[_index] : '';
 
-    return Scaffold(
+    return Focus(
+      focusNode: _focusNode,
+      autofocus: true,
+      onKeyEvent: _handleKey,
+      child: Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
         fit: StackFit.expand,
@@ -142,8 +187,12 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
               itemBuilder: (ctx, i) {
                 final rel = _paths[i];
                 final fullUrl = api.viewerImageUrl(rel);
+                final localFilePath = (state.isDesktopHost && !needsServerImageConvert(rel))
+                    ? state.resolveLocalPath(rel)
+                    : null;
                 return _ZoomableImagePage(
                   imageUrl: fullUrl,
+                  localFilePath: localFilePath,
                   headers: api.authHeaders,
                   onTap: () => setState(() => _chromeVisible = !_chromeVisible),
                   onPullDownDismiss: () => Navigator.of(context).pop(),
@@ -253,14 +302,22 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
                                   ),
                                   child: ClipRRect(
                                     borderRadius: BorderRadius.circular(4),
-                                    child: CachedNetworkImage(
-                                      imageUrl: api.imageThumbUrl(_paths[i], width: 240),
-                                      cacheManager: PrivateCacheManager.instance,
-                                      httpHeaders: api.authHeaders,
-                                      fit: BoxFit.cover,
-                                      errorWidget: (ctx, url, err) =>
-                                          Container(color: AppColors.panel),
-                                    ),
+                                    child: Platform.isWindows
+                                        ? Image.network(
+                                            api.imageThumbUrl(_paths[i], width: 240),
+                                            headers: api.authHeaders,
+                                            fit: BoxFit.cover,
+                                            errorBuilder: (_, _, _) =>
+                                                Container(color: AppColors.panel),
+                                          )
+                                        : CachedNetworkImage(
+                                            imageUrl: api.imageThumbUrl(_paths[i], width: 240),
+                                            cacheManager: PrivateCacheManager.instance,
+                                            httpHeaders: api.authHeaders,
+                                            fit: BoxFit.cover,
+                                            errorWidget: (ctx, url, err) =>
+                                                Container(color: AppColors.panel),
+                                          ),
                                   ),
                                 ),
                               );
@@ -297,18 +354,21 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
             ),
         ],
       ),
+    ),
     );
   }
 }
 
 class _ZoomableImagePage extends StatefulWidget {
   final String imageUrl;
+  final String? localFilePath;
   final Map<String, String> headers;
   final VoidCallback onTap;
   final VoidCallback onPullDownDismiss;
 
   const _ZoomableImagePage({
     required this.imageUrl,
+    this.localFilePath,
     required this.headers,
     required this.onTap,
     required this.onPullDownDismiss,
@@ -361,21 +421,48 @@ class _ZoomableImagePageState extends State<_ZoomableImagePage> {
           minScale: 1.0,
           maxScale: 5.0,
           child: Center(
-            child: CachedNetworkImage(
-              imageUrl: widget.imageUrl,
-              cacheManager: PrivateCacheManager.instance,
-              httpHeaders: widget.headers,
-              fit: BoxFit.contain,
-              placeholder: (ctx, url) => const CircularProgressIndicator(strokeWidth: 2),
-              errorWidget: (ctx, url, err) => const Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.broken_image_outlined, color: AppColors.muted, size: 42),
-                  SizedBox(height: 8),
-                  Text('图片加载失败', style: TextStyle(color: AppColors.muted)),
-                ],
-              ),
-            ),
+            child: (widget.localFilePath != null && File(widget.localFilePath!).existsSync())
+                ? Image.file(
+                    File(widget.localFilePath!),
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, _, _) => const Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.broken_image_outlined, color: AppColors.muted, size: 42),
+                        SizedBox(height: 8),
+                        Text('图片加载失败', style: TextStyle(color: AppColors.muted)),
+                      ],
+                    ),
+                  )
+                : Platform.isWindows
+                    ? Image.network(
+                        widget.imageUrl,
+                        headers: widget.headers,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, _, _) => const Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.broken_image_outlined, color: AppColors.muted, size: 42),
+                            SizedBox(height: 8),
+                            Text('图片加载失败', style: TextStyle(color: AppColors.muted)),
+                          ],
+                        ),
+                      )
+                    : CachedNetworkImage(
+                        imageUrl: widget.imageUrl,
+                        cacheManager: PrivateCacheManager.instance,
+                        httpHeaders: widget.headers,
+                        fit: BoxFit.contain,
+                        placeholder: (ctx, url) => const CircularProgressIndicator(strokeWidth: 2),
+                        errorWidget: (ctx, url, err) => const Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.broken_image_outlined, color: AppColors.muted, size: 42),
+                            SizedBox(height: 8),
+                            Text('图片加载失败', style: TextStyle(color: AppColors.muted)),
+                          ],
+                        ),
+                      ),
           ),
         ),
       ),

@@ -1,0 +1,824 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+
+import '../utils/formatters.dart';
+import '../utils/media_sort.dart';
+import 'local_library_scanner.dart';
+import 'local_media_store.dart';
+import 'local_thumb_service.dart';
+import 'win_recycle_bin.dart';
+
+/// Embedded pure-Dart HTTP (0.0.0.0:8765) + UDP auto-discovery (8766) server
+/// inside the Windows Flutter desktop EXE. 100% protocol-compatible with AV Pocket Android APK.
+class EmbeddedLanServer {
+  static const int defaultHttpPort = 8765;
+  static const int defaultUdpPort = 8766;
+  static const List<String> features = [
+    'delete', 'media', 'list', 'delete_dir', 'views', 'rename',
+    'catalog', 'progress', 'favorites', 'imgthumb', 'gallery', 'pair', 'app_version',
+  ];
+
+  final String mediaRoot;
+  final LocalMediaStore store;
+  final LocalThumbService thumbs;
+  final int httpPort;
+  final int udpPort;
+  final void Function()? onDataChanged;
+
+  HttpServer? _http;
+  RawDatagramSocket? _udp;
+  bool _running = false;
+
+  Map<String, dynamic>? _catalogRaw;
+  List<int> _catalogBytes = const [];
+  List<int> _catalogGz = const [];
+  String _catalogEtag = '';
+
+  EmbeddedLanServer({
+    required this.mediaRoot,
+    required this.store,
+    required this.thumbs,
+    this.httpPort = defaultHttpPort,
+    this.udpPort = defaultUdpPort,
+    this.onDataChanged,
+  });
+
+  bool get isRunning => _running;
+
+  void updateCatalog(Map<String, dynamic> raw) {
+    _catalogRaw = raw;
+    _catalogBytes = utf8.encode(jsonEncode(raw));
+    _catalogGz = gzip.encode(_catalogBytes);
+    final hash = sha1.convert(_catalogBytes).toString().substring(0, 16);
+    _catalogEtag = '"cat-$hash"';
+  }
+
+  Map<String, dynamic>? get catalogRaw => _catalogRaw;
+
+  Future<void> start() async {
+    if (_running) return;
+    _http = await HttpServer.bind(
+      InternetAddress.anyIPv4,
+      httpPort,
+      shared: true,
+    );
+    _http!.listen(_handleRequest, onError: (_) {});
+
+    try {
+      _udp = await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        udpPort,
+        reuseAddress: true,
+      );
+      _udp!.broadcastEnabled = true;
+      _udp!.listen(_handleUdp, onError: (_) {});
+    } catch (_) {
+      // UDP port busy should not prevent HTTP LAN server from running.
+    }
+    _running = true;
+  }
+
+  Future<void> stop() async {
+    _running = false;
+    try {
+      await _http?.close(force: true);
+    } catch (_) {}
+    _http = null;
+    try {
+      _udp?.close();
+    } catch (_) {}
+    _udp = null;
+  }
+
+  static Future<List<String>> getLanIps() async {
+    final ips = <String>[];
+    final seen = <String>{};
+    try {
+      final ifaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
+      );
+      for (final iface in ifaces) {
+        for (final addr in iface.addresses) {
+          final ip = addr.address;
+          if (!ip.startsWith('127.') && !ip.startsWith('169.254.') && ip != '0.0.0.0') {
+            if (seen.add(ip)) ips.add(ip);
+          }
+        }
+      }
+    } catch (_) {}
+    if (ips.isEmpty) ips.add('127.0.0.1');
+    return ips;
+  }
+
+  static Future<bool> configureWindowsFirewall({
+    int httpPort = defaultHttpPort,
+    int udpPort = defaultUdpPort,
+  }) async {
+    if (!Platform.isWindows) return false;
+    final inner =
+        "Remove-NetFirewallRule -DisplayName 'AV Pocket HTTP $httpPort' -ErrorAction SilentlyContinue; "
+        "Remove-NetFirewallRule -DisplayName 'AV Pocket Discovery UDP $udpPort' -ErrorAction SilentlyContinue; "
+        "New-NetFirewallRule -DisplayName 'AV Pocket HTTP $httpPort' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $httpPort -Profile Private | Out-Null; "
+        "New-NetFirewallRule -DisplayName 'AV Pocket Discovery UDP $udpPort' -Direction Inbound -Action Allow -Protocol UDP -LocalPort $udpPort -Profile Private | Out-Null;";
+    try {
+      final res = await Process.run(
+        'powershell',
+        [
+          '-NoProfile',
+          '-Command',
+          "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile -Command \"$inner\"'",
+        ],
+        runInShell: false,
+      );
+      return res.exitCode == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _handleUdp(RawSocketEvent event) async {
+    if (event != RawSocketEvent.read || _udp == null) return;
+    Datagram? dg;
+    try {
+      dg = _udp!.receive();
+    } catch (_) {
+      return;
+    }
+    if (dg == null) return;
+    final text = utf8.decode(dg.data, allowMalformed: true);
+    if (!text.contains('AV_POCKET_DISCOVER')) return;
+
+    final ips = await getLanIps();
+    final reply = jsonEncode({
+      'type': 'av_pocket_server',
+      'server_id': store.serverId,
+      'name': Platform.localHostname,
+      'ip': ips.first,
+      'ips': ips,
+      'port': httpPort,
+      'version': 10,
+      'requires_pin': true,
+    });
+    try {
+      _udp!.send(utf8.encode(reply), dg.address, dg.port);
+    } catch (_) {}
+  }
+
+  bool _isLocal(HttpRequest req) {
+    final ip = req.connectionInfo?.remoteAddress.address ?? '';
+    return ip == '127.0.0.1' || ip == '::1' || ip == '::ffff:127.0.0.1';
+  }
+
+  String _extractToken(HttpRequest req) {
+    final auth = req.headers.value('authorization') ?? '';
+    if (auth.toLowerCase().startsWith('bearer ')) {
+      final t = auth.substring(7).trim();
+      if (t.isNotEmpty) return t;
+    }
+    return (req.uri.queryParameters['token'] ?? '').trim();
+  }
+
+  bool _isAuthed(HttpRequest req) {
+    if (_isLocal(req)) return true;
+    return store.verifyToken(_extractToken(req));
+  }
+
+  String _safeResolve(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty) throw const FormatException('路径不能为空');
+    final rootNorm = Directory(mediaRoot).absolute.path.replaceAll(RegExp(r'[\\/]+$'), '');
+    final rootLower = rootNorm.toLowerCase();
+
+    String candidate;
+    final isAbs = RegExp(r'^[A-Za-z]:[\\/]').hasMatch(trimmed) || trimmed.startsWith(r'\\');
+    if (isAbs) {
+      candidate = File(trimmed).absolute.path;
+    } else {
+      final rel = trimmed.replaceAll('\\', '/').replaceFirst(RegExp(r'^/+'), '');
+      candidate = File('$rootNorm${Platform.pathSeparator}${rel.replaceAll('/', Platform.pathSeparator)}')
+          .absolute
+          .path;
+    }
+    // Canonicalize .. segments
+    candidate = Uri.file(candidate).toFilePath(windows: Platform.isWindows);
+    candidate = candidate.replaceAll(RegExp(r'[\\/]+$'), '');
+    final candLower = candidate.toLowerCase();
+    if (candLower != rootLower && !candLower.startsWith('$rootLower${Platform.pathSeparator}')) {
+      throw const FormatException('路径超出允许范围');
+    }
+    return candidate;
+  }
+
+  bool _isProtected(String absPath) {
+    final rootNorm = Directory(mediaRoot).absolute.path.replaceAll(RegExp(r'[\\/]+$'), '');
+    final p = absPath.toLowerCase();
+    final r = rootNorm.toLowerCase();
+    if (p == r) return true;
+    for (final sub in const ['_工具', 'av_pocket', '.git']) {
+      final sp = '$r${Platform.pathSeparator}$sub'.toLowerCase();
+      if (p == sp || p.startsWith('$sp${Platform.pathSeparator}')) return true;
+    }
+    return false;
+  }
+
+  String _relFromAbs(String absPath) {
+    final rootNorm = Directory(mediaRoot).absolute.path.replaceAll(RegExp(r'[\\/]+$'), '');
+    final stripped = absPath.substring(rootNorm.length).replaceFirst(RegExp(r'^[\\/]+'), '');
+    return stripped.replaceAll('\\', '/');
+  }
+
+  void _cors(HttpResponse res) {
+    res.headers.set('Access-Control-Allow-Origin', '*');
+    res.headers.set('Access-Control-Allow-Headers', '*');
+    res.headers.set('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
+  }
+
+  Future<void> _sendJson(HttpRequest req, Map<String, dynamic> obj, {int status = 200}) async {
+    final res = req.response;
+    final body = utf8.encode(jsonEncode(obj));
+    res.statusCode = status;
+    res.headers.contentType = ContentType('application', 'json', charset: 'utf-8');
+    res.headers.set('Content-Length', body.length.toString());
+    res.headers.set('Cache-Control', 'no-store');
+    _cors(res);
+    if (req.method != 'HEAD') res.add(body);
+    await res.close();
+  }
+
+  Future<void> _sendBytes(
+    HttpRequest req,
+    List<int> bytes, {
+    int status = 200,
+    required String contentType,
+    String cacheControl = 'no-store',
+    Map<String, String>? extraHeaders,
+  }) async {
+    final res = req.response;
+    res.statusCode = status;
+    res.headers.set('Content-Type', contentType);
+    res.headers.set('Content-Length', bytes.length.toString());
+    res.headers.set('Cache-Control', cacheControl);
+    extraHeaders?.forEach((k, v) => res.headers.set(k, v));
+    _cors(res);
+    if (req.method != 'HEAD') res.add(bytes);
+    await res.close();
+  }
+
+  Future<Map<String, dynamic>> _readJsonBody(HttpRequest req) async {
+    final raw = await utf8.decoder.bind(req).join();
+    if (raw.trim().isEmpty) return {};
+    final obj = jsonDecode(raw);
+    return obj is Map ? Map<String, dynamic>.from(obj) : {};
+  }
+
+  String _guessMime(String path) {
+    final ext = fileExtLabel(path).toLowerCase();
+    switch (ext) {
+      case 'mp4':
+      case 'm4v':
+        return 'video/mp4';
+      case 'mov':
+        return 'video/quicktime';
+      case 'mkv':
+        return 'video/x-matroska';
+      case 'avi':
+        return 'video/x-msvideo';
+      case 'wmv':
+        return 'video/x-ms-wmv';
+      case 'flv':
+        return 'video/x-flv';
+      case 'ts':
+        return 'video/mp2t';
+      case 'webm':
+        return 'video/webm';
+      case 'jpg':
+      case 'jpeg':
+        return 'image/jpeg';
+      case 'png':
+        return 'image/png';
+      case 'gif':
+        return 'image/gif';
+      case 'webp':
+        return 'image/webp';
+      case 'bmp':
+        return 'image/bmp';
+      case 'heic':
+        return 'image/heic';
+      case 'heif':
+        return 'image/heif';
+      case 'apk':
+        return 'application/vnd.android.package-archive';
+      default:
+        return 'application/octet-stream';
+    }
+  }
+
+  Future<void> _sendFileStream(
+    HttpRequest req,
+    File file, {
+    String? contentType,
+    Map<String, String>? extraHeaders,
+  }) async {
+    final res = req.response;
+    final fileSize = await file.length();
+    final rng = req.headers.value('range');
+    var start = 0;
+    var end = fileSize - 1;
+    var code = 200;
+
+    if (rng != null && fileSize > 0) {
+      final m = RegExp(r'bytes=(\d*)-(\d*)').firstMatch(rng.trim());
+      if (m != null) {
+        final sStr = m.group(1) ?? '';
+        final eStr = m.group(2) ?? '';
+        if (sStr.isNotEmpty) {
+          start = int.parse(sStr);
+          end = eStr.isNotEmpty ? int.parse(eStr) : fileSize - 1;
+        } else if (eStr.isNotEmpty) {
+          final len = int.parse(eStr);
+          start = (fileSize - len).clamp(0, fileSize - 1);
+          end = fileSize - 1;
+        }
+        if (start >= fileSize || end < start) {
+          res.statusCode = 416;
+          res.headers.set('Content-Range', 'bytes */$fileSize');
+          _cors(res);
+          await res.close();
+          return;
+        }
+        if (end >= fileSize) end = fileSize - 1;
+        code = 206;
+      }
+    }
+
+    final length = fileSize > 0 ? (end - start + 1) : 0;
+    res.statusCode = code;
+    res.headers.set('Content-Type', contentType ?? _guessMime(file.path));
+    res.headers.set('Accept-Ranges', 'bytes');
+    res.headers.set('Content-Length', length.toString());
+    res.headers.set('Cache-Control', 'no-store');
+    if (code == 206) {
+      res.headers.set('Content-Range', 'bytes $start-$end/$fileSize');
+    }
+    extraHeaders?.forEach((k, v) => res.headers.set(k, v));
+    _cors(res);
+
+    if (req.method == 'HEAD' || length == 0) {
+      await res.close();
+      return;
+    }
+
+    try {
+      await res.addStream(file.openRead(start, end + 1));
+    } catch (_) {}
+    try {
+      await res.close();
+    } catch (_) {}
+  }
+
+  Map<String, dynamic> getAppVersionInfo() {
+    var version = '1.1.0';
+    var build = 2;
+    var notes = '';
+    var updatedAt = 0;
+
+    final vf = File(store.appVersionPath);
+    if (vf.existsSync()) {
+      try {
+        final obj = jsonDecode(vf.readAsStringSync().replaceFirst('\uFEFF', ''));
+        if (obj is Map) {
+          version = (obj['version'] ?? version).toString().trim();
+          build = (obj['build'] as num?)?.toInt() ?? build;
+          notes = (obj['notes'] ?? '').toString();
+          updatedAt = (obj['updated_at'] as num?)?.toInt() ?? 0;
+        }
+      } catch (_) {}
+    }
+
+    final apkFile = File(store.apkPath);
+    final apkAvail = apkFile.existsSync();
+    final apkSize = apkAvail ? apkFile.lengthSync() : 0;
+    if (apkAvail && updatedAt == 0) {
+      updatedAt = apkFile.lastModifiedSync().millisecondsSinceEpoch;
+    }
+    return {
+      'ok': true,
+      'version': version,
+      'build': build,
+      'notes': notes,
+      'updated_at': updatedAt,
+      'apk_available': apkAvail,
+      'apk_size': apkSize,
+      'download_path': '/apk',
+      'repo': 'wacilimonster-source/luyiguan',
+    };
+  }
+
+  Future<void> _handleRequest(HttpRequest req) async {
+    try {
+      if (req.method == 'OPTIONS') {
+        req.response.statusCode = 204;
+        _cors(req.response);
+        await req.response.close();
+        return;
+      }
+
+      final path = req.uri.path;
+      final q = req.uri.queryParameters;
+
+      // Public ping
+      if (path == '/api/ping') {
+        return await _sendJson(req, {
+          'ok': true,
+          'version': 10,
+          'server_id': store.serverId,
+          'hostname': Platform.localHostname,
+          'port': httpPort,
+          'features': features,
+          'auth_required': !_isLocal(req),
+          'authenticated': _isAuthed(req),
+        });
+      }
+
+      // Public LAN pairing endpoint
+      if (path == '/api/auth/pair' && req.method == 'POST') {
+        final ip = req.connectionInfo?.remoteAddress.address ?? 'unknown';
+        if (!store.checkPairRateLimit(ip)) {
+          return await _sendJson(req, {'ok': false, 'error': '尝试次数过多，请 1 分钟后再试'}, status: 429);
+        }
+        final body = await _readJsonBody(req);
+        final pin = (body['pin'] ?? '').toString().trim();
+        final deviceName = (body['device_name'] ?? 'Android 设备').toString();
+        if (!store.verifyPin(pin)) {
+          store.recordPairFailure(ip);
+          return await _sendJson(req, {'ok': false, 'error': 'PIN 码不正确'}, status: 403);
+        }
+        store.clearPairFailures(ip);
+        final tok = store.issueToken(deviceName);
+        onDataChanged?.call();
+        return await _sendJson(req, {
+          'ok': true,
+          'token': tok,
+          'server_id': store.serverId,
+          'hostname': Platform.localHostname,
+          'port': httpPort,
+        });
+      }
+
+      // APK download endpoint
+      if (path == '/apk') {
+        final pin = (q['pin'] ?? '').trim();
+        final allowed = _isLocal(req) || _isAuthed(req) || (pin.isNotEmpty && store.verifyPin(pin));
+        if (!allowed) {
+          return await _sendJson(req, {'ok': false, 'error': '需要有效 PIN 或令牌才能下载 APK'}, status: 401);
+        }
+        final apk = File(store.apkPath);
+        if (!await apk.exists()) {
+          return await _sendJson(req, {'ok': false, 'error': '尚未找到 AV_Pocket.apk'}, status: 404);
+        }
+        return await _sendFileStream(
+          req,
+          apk,
+          contentType: 'application/vnd.android.package-archive',
+          extraHeaders: {'Content-Disposition': 'attachment; filename="AV_Pocket.apk"'},
+        );
+      }
+
+      // Everything else requires localhost or valid token
+      if (!_isAuthed(req)) {
+        return await _sendJson(req, {'ok': false, 'error': '未授权，请先配对'}, status: 401);
+      }
+
+      if (path == '/api/app/version') {
+        return await _sendJson(req, getAppVersionInfo());
+      }
+
+      if (path == '/api/catalog') {
+        if (_catalogBytes.isEmpty) {
+          final raw = await LocalLibraryScanner.scanToRawJson(mediaRoot);
+          updateCatalog(raw);
+        }
+        final inm = (req.headers.value('if-none-match') ?? '').trim();
+        if (inm.isNotEmpty && inm == _catalogEtag) {
+          req.response.statusCode = 304;
+          req.response.headers.set('ETag', _catalogEtag);
+          req.response.headers.set('Vary', 'Accept-Encoding');
+          _cors(req.response);
+          await req.response.close();
+          return;
+        }
+        final ae = (req.headers.value('accept-encoding') ?? '').toLowerCase();
+        if (ae.contains('gzip')) {
+          return await _sendBytes(
+            req,
+            _catalogGz,
+            contentType: 'application/json; charset=utf-8',
+            cacheControl: 'no-cache',
+            extraHeaders: {
+              'ETag': _catalogEtag,
+              'Content-Encoding': 'gzip',
+              'Vary': 'Accept-Encoding',
+            },
+          );
+        }
+        return await _sendBytes(
+          req,
+          _catalogBytes,
+          contentType: 'application/json; charset=utf-8',
+          cacheControl: 'no-cache',
+          extraHeaders: {'ETag': _catalogEtag, 'Vary': 'Accept-Encoding'},
+        );
+      }
+
+      if (path == '/api/views' || (path == '/api/progress' && req.method != 'POST')) {
+        return await _sendJson(req, {
+          'ok': true,
+          'files': store.getAllViews(),
+          'server_time': DateTime.now().millisecondsSinceEpoch,
+        });
+      }
+
+      if (path == '/api/view' && req.method == 'POST') {
+        final body = await _readJsonBody(req);
+        final abs = _safeResolve((body['path'] ?? '').toString());
+        if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径'}, status: 403);
+        final rec = store.recordView(_relFromAbs(abs));
+        onDataChanged?.call();
+        return await _sendJson(req, {
+          'ok': true,
+          'view_key': rec['key'],
+          'viewed_at': rec['last_viewed_at'],
+          'first_viewed_at': rec['first_viewed_at'],
+          'view_count': rec['view_count'],
+          'position_sec': rec['position_sec'] ?? 0,
+          'duration_sec': rec['duration_sec'] ?? 0,
+        });
+      }
+
+      if (path == '/api/progress' && req.method == 'POST') {
+        final body = await _readJsonBody(req);
+        final abs = _safeResolve((body['path'] ?? '').toString());
+        if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径'}, status: 403);
+        final rec = store.recordProgress(
+          _relFromAbs(abs),
+          positionSec: (body['position_sec'] as num?)?.toDouble() ?? 0,
+          durationSec: (body['duration_sec'] as num?)?.toDouble() ?? 0,
+          markViewed: body['mark_viewed'] == true,
+        );
+        onDataChanged?.call();
+        return await _sendJson(req, {'ok': true, 'view_key': rec['key'], 'record': rec});
+      }
+
+      if (path == '/api/views/delete' && req.method == 'POST') {
+        final body = await _readJsonBody(req);
+        final key = (body['key'] ?? body['path'] ?? '').toString();
+        final clearOnly = body['clear_progress_only'] == true;
+        final removed = store.deleteViewEntry(key, clearProgressOnly: clearOnly);
+        onDataChanged?.call();
+        return await _sendJson(req, {'ok': true, 'removed': removed});
+      }
+
+      if (path == '/api/favorites') {
+        if (req.method == 'POST') {
+          final body = await _readJsonBody(req);
+          final res = store.updateFavorite(
+            (body['action'] ?? 'toggle').toString(),
+            (body['bucket'] ?? 'files').toString(),
+            (body['key'] ?? '').toString(),
+          );
+          onDataChanged?.call();
+          return await _sendJson(req, {'ok': true, 'active': res.active, 'favorites': res.favorites});
+        }
+        return await _sendJson(req, {'ok': true, 'favorites': store.getAllFavorites()});
+      }
+
+      if (path == '/api/thumb') {
+        final abs = _safeResolve(q['path'] ?? '');
+        if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径'}, status: 403);
+        if (!isVideoName(abs)) return await _sendJson(req, {'ok': false, 'error': '非视频文件'}, status: 404);
+        final bytes = await thumbs.getVideoThumb(abs);
+        if (bytes == null) return await _sendJson(req, {'ok': false, 'error': '抽帧失败'}, status: 404);
+        return await _sendBytes(
+          req,
+          bytes,
+          contentType: 'image/jpeg',
+          cacheControl: 'public, max-age=604800, immutable',
+        );
+      }
+
+      if (path == '/api/imgthumb') {
+        final abs = _safeResolve(q['path'] ?? '');
+        if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径'}, status: 403);
+        if (!isImageName(abs)) return await _sendJson(req, {'ok': false, 'error': '非图片文件'}, status: 404);
+        final w = int.tryParse(q['w'] ?? '480') ?? 480;
+        final bytes = await thumbs.getImageThumb(abs, width: w);
+        if (bytes == null) return await _sendJson(req, {'ok': false, 'error': '缩略图生成失败'}, status: 404);
+        return await _sendBytes(
+          req,
+          bytes,
+          contentType: 'image/jpeg',
+          cacheControl: 'public, max-age=604800, immutable',
+        );
+      }
+
+      if (path == '/api/media') {
+        final abs = _safeResolve(q['path'] ?? '');
+        if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径'}, status: 403);
+        final f = File(abs);
+        if (!await f.exists()) return await _sendJson(req, {'ok': false, 'error': '文件不存在'}, status: 404);
+        return await _sendFileStream(req, f);
+      }
+
+      if (path == '/api/gallery') {
+        final href = q['href'] ?? q['path'] ?? '';
+        final rel = decodeHrefToRelPath(href);
+        final abs = _safeResolve(rel);
+        if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径'}, status: 403);
+        final f = File(abs);
+        if (!await f.exists()) return await _sendJson(req, {'ok': false, 'error': '画廊文件不存在'}, status: 404);
+        return await _sendJson(req, _parseGalleryHtml(f));
+      }
+
+      if (path == '/api/list') {
+        final abs = _safeResolve(q['path'] ?? '');
+        if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径'}, status: 403);
+        final dir = Directory(abs);
+        if (!await dir.exists()) return await _sendJson(req, {'ok': false, 'error': '目录不存在'}, status: 404);
+        final excludes = (req.uri.queryParametersAll['exclude'] ?? const [])
+            .map((e) => e.toLowerCase())
+            .toSet()
+          ..add('_预览图集');
+        return await _sendJson(req, _scanSingleDir(dir, excludes));
+      }
+
+      if (path == '/api/delete' && req.method == 'POST') {
+        final body = await _readJsonBody(req);
+        final abs = _safeResolve((body['path'] ?? '').toString());
+        final permanent = body['permanent'] == true;
+        if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径禁止删除'}, status: 403);
+        final rel = _relFromAbs(abs);
+        final isDir = FileSystemEntity.isDirectorySync(abs);
+        if (isDir) {
+          if (permanent) {
+            await Directory(abs).delete(recursive: true);
+          } else {
+            await WinRecycleBin.moveToRecycleBin(abs);
+          }
+        } else {
+          final f = File(abs);
+          if (!await f.exists()) return await _sendJson(req, {'ok': false, 'error': '文件不存在'}, status: 404);
+          if (permanent) {
+            await f.delete();
+          } else {
+            await WinRecycleBin.moveToRecycleBin(abs);
+          }
+        }
+        store.removeForPath(rel);
+        final raw = await LocalLibraryScanner.scanToRawJson(mediaRoot);
+        updateCatalog(raw);
+        await LocalLibraryScanner.saveCache(store.catalogCachePath, raw);
+        onDataChanged?.call();
+        return await _sendJson(req, {'ok': true, 'path': abs, 'permanent': permanent, 'synced': true});
+      }
+
+      if (path == '/api/rename' && req.method == 'POST') {
+        final body = await _readJsonBody(req);
+        final abs = _safeResolve((body['path'] ?? '').toString());
+        final newName = (body['new_name'] ?? '').toString().trim();
+        if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径禁止重命名'}, status: 403);
+        if (newName.isEmpty || RegExp(r'[<>:"/\\|?*\x00-\x1f]').hasMatch(newName)) {
+          return await _sendJson(req, {'ok': false, 'error': '文件夹名称不合法'}, status: 400);
+        }
+        final dir = Directory(abs);
+        if (!await dir.exists()) return await _sendJson(req, {'ok': false, 'error': '文件夹不存在'}, status: 404);
+        final parent = dir.parent.path;
+        final newAbs = '$parent${Platform.pathSeparator}$newName';
+        final oldRel = _relFromAbs(abs);
+        final newRel = _relFromAbs(newAbs);
+        await dir.rename(newAbs);
+        store.renameForPath(oldRel, newRel);
+        final raw = await LocalLibraryScanner.scanToRawJson(mediaRoot);
+        updateCatalog(raw);
+        await LocalLibraryScanner.saveCache(store.catalogCachePath, raw);
+        onDataChanged?.call();
+        return await _sendJson(req, {
+          'ok': true,
+          'old_rel': oldRel,
+          'new_rel': newRel,
+          'new_path': newAbs,
+          'name': newName,
+        });
+      }
+
+      return await _sendJson(req, {'ok': false, 'error': 'not found'}, status: 404);
+    } catch (e) {
+      return await _sendJson(req, {'ok': false, 'error': e.toString()}, status: 400);
+    }
+  }
+
+  Map<String, dynamic> _parseGalleryHtml(File file) {
+    final text = file.readAsStringSync();
+    final mTitle = RegExp(r'<h1[^>]*>(.*?)</h1>', dotAll: true).firstMatch(text);
+    final title = mTitle != null
+        ? mTitle.group(1)!.replaceAll(RegExp(r'<[^>]+>'), '').trim()
+        : baseName(file.parent.parent.path);
+    final mItems = RegExp(r'const ITEMS = (\[.*?\]);', dotAll: true).firstMatch(text);
+    if (mItems == null) throw const FormatException('画廊文件不包含 ITEMS 数据');
+    final rawItems = jsonDecode(mItems.group(1)!) as List;
+    final galDir = file.parent.path;
+    final colDir = file.parent.parent.path;
+    final items = <Map<String, dynamic>>[];
+
+    for (final it in rawItems) {
+      if (it is! Map) continue;
+      final name = (it['name'] ?? '').toString();
+      final thumb = (it['thumb'] ?? '').toString();
+      final thumbAbs = '$galDir${Platform.pathSeparator}$thumb';
+      final vidAbs = '$colDir${Platform.pathSeparator}$name';
+      final thumbRel = thumb.isNotEmpty && File(thumbAbs).existsSync() ? _relFromAbs(thumbAbs) : '';
+      final videoRel = name.isNotEmpty && File(vidAbs).existsSync() ? _relFromAbs(vidAbs) : '';
+      items.add({
+        'name': name,
+        'thumb_rel': thumbRel,
+        'video_rel': videoRel,
+        'video_exists': videoRel.isNotEmpty,
+        'duration': (it['duration'] as num?)?.toDouble() ?? 0,
+        'duration_str': (it['duration_str'] ?? '').toString(),
+        'width': (it['width'] as num?)?.toInt() ?? 0,
+        'height': (it['height'] as num?)?.toInt() ?? 0,
+        'res': (it['res'] ?? '').toString(),
+        'size': (it['size'] as num?)?.toInt() ?? 0,
+        'size_str': (it['size_str'] ?? '').toString(),
+      });
+    }
+    return {
+      'ok': true,
+      'title': title,
+      'gallery_rel': _relFromAbs(file.path),
+      'collection_rel': _relFromAbs(colDir),
+      'items': items,
+    };
+  }
+
+  Map<String, dynamic> _scanSingleDir(Directory root, Set<String> excludes) {
+    final filesOut = <List<dynamic>>[];
+    var vids = 0;
+    var imgs = 0;
+    var other = 0;
+    var totalSize = 0;
+
+    final subdirs = root
+        .listSync(followLinks: false)
+        .whereType<Directory>()
+        .map((d) => baseName(d.path))
+        .toList()
+      ..sort(naturalCompare);
+
+    void walk(Directory cur, String prefix) {
+      final ents = cur.listSync(followLinks: false);
+      for (final e in ents) {
+        final bn = baseName(e.path);
+        if (e is Directory) {
+          if (bn.toLowerCase() == '_预览图集') continue;
+          if (prefix.isEmpty && excludes.contains(bn.toLowerCase())) continue;
+          walk(e, prefix.isEmpty ? bn : '$prefix/$bn');
+        } else if (e is File) {
+          int sz;
+          try {
+            sz = e.lengthSync();
+          } catch (_) {
+            continue;
+          }
+          final rel = prefix.isEmpty ? bn : '$prefix/$bn';
+          filesOut.add([rel, sz]);
+          totalSize += sz;
+          if (isVideoName(bn)) {
+            vids++;
+          } else if (isImageName(bn)) {
+            imgs++;
+          } else {
+            other++;
+          }
+        }
+      }
+    }
+
+    walk(root, '');
+    return {
+      'ok': true,
+      'path': root.path,
+      'files': filesOut,
+      'subdir_names': subdirs,
+      'vids': vids,
+      'imgs': imgs,
+      'other': other,
+      'size': totalSize,
+      'size_str': fmtSize(totalSize),
+      'total_files': filesOut.length,
+    };
+  }
+}
