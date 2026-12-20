@@ -42,8 +42,10 @@ class _SettingsTabState extends State<SettingsTab> {
     if (_checkingUpdate) return;
     setState(() => _checkingUpdate = true);
     try {
-      final api = context.read<AppState>().api;
-      final res = await UpdateService.checkForUpdate(api: api);
+      final state = context.read<AppState>();
+      final res = await UpdateService.checkForUpdate(
+        api: state.isDesktopHost ? null : state.api,
+      );
       if (!mounted) return;
       if (res == null) {
         ScaffoldMessenger.of(context).showSnackBar(

@@ -88,7 +88,7 @@ class AppState extends ChangeNotifier {
   int cacheSizeBytes = 0;
 
   // ---------- Init & Persistence ----------
-  Future<void> init() async {
+  Future<void> init({String? initialMediaRoot}) async {
     _prefs = await SharedPreferences.getInstance();
     blurCovers = _prefs?.getBool(_kBlurCovers) ?? true;
     readOnlyMode = _prefs?.getBool(_kReadOnly) ?? false;
@@ -104,7 +104,7 @@ class AppState extends ChangeNotifier {
     lanServerEnabled = _prefs?.getBool(_kLanEnabled) ?? true;
 
     if (isDesktopHost) {
-      await _initDesktopHost();
+      await _initDesktopHost(initialMediaRoot: initialMediaRoot);
       initialized = true;
       notifyListeners();
       return;
@@ -147,12 +147,23 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  String _detectDefaultMediaRoot() {
+  String _detectDefaultMediaRoot({String? overrideRoot}) {
+    if (overrideRoot != null &&
+        overrideRoot.isNotEmpty &&
+        Directory(overrideRoot).existsSync()) {
+      return overrideRoot;
+    }
+    final envRoot = Platform.environment['AV_MEDIA_ROOT'];
+    if (envRoot != null &&
+        envRoot.isNotEmpty &&
+        Directory(envRoot).existsSync()) {
+      return envRoot;
+    }
     final saved = _prefs?.getString(_kMediaRoot);
     if (saved != null && saved.isNotEmpty && Directory(saved).existsSync()) {
       return saved;
     }
-    // Auto-detect exe parent/grandparent if placed inside <root>\_工具\AV_Pocket_PC\
+    // Auto-detect exe parent/grandparent if placed inside <root>\_工具\ or <root>\_工具\AV_Pocket_PC\
     try {
       final exeDir = File(Platform.resolvedExecutable).parent;
       final p1 = exeDir.parent;
@@ -168,8 +179,8 @@ class AppState extends ChangeNotifier {
     return Directory.current.path;
   }
 
-  Future<void> _initDesktopHost() async {
-    mediaRoot = _detectDefaultMediaRoot();
+  Future<void> _initDesktopHost({String? initialMediaRoot}) async {
+    mediaRoot = _detectDefaultMediaRoot(overrideRoot: initialMediaRoot);
     _prefs?.setString(_kMediaRoot, mediaRoot);
     lanIps = await EmbeddedLanServer.getLanIps();
 

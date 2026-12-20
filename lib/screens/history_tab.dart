@@ -14,7 +14,8 @@ import 'video_player_screen.dart';
 enum _HistoryFilter { all, videos, images, week, month }
 
 class HistoryTab extends StatefulWidget {
-  const HistoryTab({super.key});
+  final ValueChanged<String>? onOpenCollection;
+  const HistoryTab({super.key, this.onOpenCollection});
 
   @override
   State<HistoryTab> createState() => _HistoryTabState();
@@ -390,11 +391,16 @@ class _HistoryTabState extends State<HistoryTab> {
                     trailing: PopupMenuButton<String>(
                       onSelected: (v) {
                         if (v == 'dir') {
-                          Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => CollectionDetailScreen(relPath: entry.nodeRel),
-                            ),
-                          );
+                          final cb = widget.onOpenCollection;
+                          if (cb != null) {
+                            cb(entry.nodeRel);
+                          } else {
+                            Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => CollectionDetailScreen(relPath: entry.nodeRel),
+                              ),
+                            );
+                          }
                         } else if (v == 'del') {
                           state.deleteViewHistory(kv.key);
                         }

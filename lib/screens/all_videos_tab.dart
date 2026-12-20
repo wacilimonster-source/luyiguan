@@ -18,7 +18,8 @@ enum _VideoStatusFilter { all, unviewed, viewed, resuming }
 
 class AllVideosTab extends StatefulWidget {
   final String externalQuery;
-  const AllVideosTab({super.key, this.externalQuery = ''});
+  final ValueChanged<String>? onOpenCollection;
+  const AllVideosTab({super.key, this.externalQuery = '', this.onOpenCollection});
 
   @override
   State<AllVideosTab> createState() => _AllVideosTabState();
@@ -517,9 +518,14 @@ class _AllVideosTabState extends State<AllVideosTab> {
         ),
       );
     } else if (chosen == 'dir') {
-      Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => CollectionDetailScreen(relPath: f.nodeRel)),
-      );
+      final cb = widget.onOpenCollection;
+      if (cb != null) {
+        cb(f.nodeRel);
+      } else {
+        Navigator.of(context).push(
+          MaterialPageRoute(builder: (_) => CollectionDetailScreen(relPath: f.nodeRel)),
+        );
+      }
     } else if (chosen == 'reveal') {
       SystemChannel.revealInExplorer(state.resolveLocalPath(f.viewKey));
     } else if (chosen == 'later') {

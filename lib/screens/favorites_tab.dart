@@ -11,7 +11,21 @@ import 'image_viewer_screen.dart';
 import 'video_player_screen.dart';
 
 class FavoritesTab extends StatelessWidget {
-  const FavoritesTab({super.key});
+  final ValueChanged<String>? onOpenCollection;
+  const FavoritesTab({super.key, this.onOpenCollection});
+
+  void _openCollection(BuildContext context, String relPath) {
+    final cb = onOpenCollection;
+    if (cb != null) {
+      cb(relPath);
+    } else {
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => CollectionDetailScreen(relPath: relPath),
+        ),
+      );
+    }
+  }
 
   FileEntry _entryFromKey(AppState state, String key) {
     final existing = state.catalog?.fileIndex[key];
@@ -241,11 +255,7 @@ class FavoritesTab extends StatelessWidget {
               icon: const Icon(Icons.star_rounded, color: AppColors.amber),
               onPressed: () => state.toggleFavorite('collections', rel),
             ),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => CollectionDetailScreen(relPath: rel),
-              ),
-            ),
+            onTap: () => _openCollection(context, rel),
           ),
         );
       },

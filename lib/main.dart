@@ -10,12 +10,27 @@ import 'screens/main_shell.dart';
 import 'state/app_state.dart';
 import 'theme/app_theme.dart';
 
-void main() {
+String? _parseMediaRootArg(List<String> args) {
+  for (var i = 0; i < args.length; i++) {
+    final a = args[i];
+    if (a.startsWith('--media-root=')) {
+      final v = a.substring('--media-root='.length).trim();
+      if (v.isNotEmpty) return v;
+    } else if (a == '--media-root' && i + 1 < args.length) {
+      final v = args[i + 1].trim();
+      if (v.isNotEmpty) return v;
+    }
+  }
+  return null;
+}
+
+void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
+  final initialMediaRoot = _parseMediaRootArg(args);
   runApp(
     ChangeNotifierProvider(
-      create: (_) => AppState()..init(),
+      create: (_) => AppState()..init(initialMediaRoot: initialMediaRoot),
       child: const AVPocketApp(),
     ),
   );

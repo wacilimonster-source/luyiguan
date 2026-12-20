@@ -13,7 +13,8 @@ import 'video_player_screen.dart';
 enum _SearchFilter { all, collections, videos, images }
 
 class SearchScreen extends StatefulWidget {
-  const SearchScreen({super.key});
+  final ValueChanged<String>? onOpenCollection;
+  const SearchScreen({super.key, this.onOpenCollection});
 
   @override
   State<SearchScreen> createState() => _SearchScreenState();
@@ -28,6 +29,19 @@ class _SearchScreenState extends State<SearchScreen> {
   void dispose() {
     _ctrl.dispose();
     super.dispose();
+  }
+
+  void _openCollection(BuildContext context, String relPath) {
+    final cb = widget.onOpenCollection;
+    if (cb != null) {
+      cb(relPath);
+    } else {
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => CollectionDetailScreen(relPath: relPath),
+        ),
+      );
+    }
   }
 
   @override
@@ -157,11 +171,7 @@ class _SearchScreenState extends State<SearchScreen> {
                                       style: const TextStyle(color: AppColors.muted, fontSize: 11.5),
                                     ),
                                     trailing: const Icon(Icons.chevron_right_rounded, color: AppColors.muted),
-                                    onTap: () => Navigator.of(context).push(
-                                      MaterialPageRoute(
-                                        builder: (_) => CollectionDetailScreen(relPath: c.relPath),
-                                      ),
-                                    ),
+                                    onTap: () => _openCollection(context, c.relPath),
                                   ),
                                 )),
                             const SizedBox(height: 10),
@@ -191,11 +201,7 @@ class _SearchScreenState extends State<SearchScreen> {
                                     ),
                                     trailing: IconButton(
                                       icon: const Icon(Icons.folder_open_rounded, size: 19, color: AppColors.muted),
-                                      onPressed: () => Navigator.of(context).push(
-                                        MaterialPageRoute(
-                                          builder: (_) => CollectionDetailScreen(relPath: f.nodeRel),
-                                        ),
-                                      ),
+                                      onPressed: () => _openCollection(context, f.nodeRel),
                                     ),
                                     onTap: () {
                                       final node = cat?.nodeIndex[f.nodeRel];

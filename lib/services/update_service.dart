@@ -86,25 +86,32 @@ class UpdateService {
     Map<String, dynamic> j, {
     required String currentVersion,
     required int currentBuild,
+    bool preferWindowsAsset = false,
   }) {
     final tag = (j['tag_name'] ?? '').toString().trim();
     if (tag.isEmpty) return null;
     final cleanVer = tag.startsWith('v') || tag.startsWith('V')
         ? tag.substring(1)
         : tag;
-    var apkUrl = '';
-    var apkSize = 0;
+    var assetUrl = '';
+    var assetSize = 0;
     final assets = j['assets'];
     if (assets is List) {
-      for (final a in assets) {
-        if (a is Map) {
-          final name = (a['name'] ?? '').toString().toLowerCase();
-          if (name.endsWith('.apk')) {
-            apkUrl = (a['browser_download_url'] ?? '').toString();
-            apkSize = (a['size'] as num?)?.toInt() ?? 0;
-            break;
+      final preferredExts = preferWindowsAsset
+          ? const ['.exe', '.zip', '.apk']
+          : const ['.apk'];
+      for (final ext in preferredExts) {
+        for (final a in assets) {
+          if (a is Map) {
+            final name = (a['name'] ?? '').toString().toLowerCase();
+            if (name.endsWith(ext)) {
+              assetUrl = (a['browser_download_url'] ?? '').toString();
+              assetSize = (a['size'] as num?)?.toInt() ?? 0;
+              break;
+            }
           }
         }
+        if (assetUrl.isNotEmpty) break;
       }
     }
     final htmlUrl = (j['html_url'] ?? githubReleasesUrl).toString();
@@ -117,9 +124,9 @@ class UpdateService {
       hasUpdate: hasUpdate,
       source: 'github',
       releaseNotes: (j['body'] ?? '').toString().trim(),
-      downloadUrl: apkUrl,
+      downloadUrl: assetUrl,
       htmlUrl: htmlUrl,
-      assetSize: apkSize,
+      assetSize: assetSize,
       publishedAt: (j['published_at'] ?? '').toString(),
     );
   }
@@ -164,6 +171,7 @@ class UpdateService {
         Map<String, dynamic>.from(j),
         currentVersion: curVer,
         currentBuild: curBuild,
+        preferWindowsAsset: Platform.isWindows,
       );
     } catch (_) {
       return null;
@@ -236,8 +244,10 @@ class UpdateService {
     UpdateInfo info, {
     required void Function(int received, int total) onProgress,
   }) async {
-    if (info.downloadUrl.isEmpty) {
-      return SystemChannel.openUrl(info.htmlUrl);
+    if (Platform.isWindows || info.downloadUrl.isEmpty) {
+      return SystemChannel.openUrl(
+        info.downloadUrl.isNotEmpty ? info.downloadUrl : info.htmlUrl,
+      );
     }
 
     final filesDir = await getApplicationSupportDirectory();

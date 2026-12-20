@@ -57,3 +57,10 @@ server/*.json
 server/__pycache__/
 server/backups/
 __pycache__/
+*.exe
+*.dll
+*.obj
+*.res
+*.zip
+*.lnk
+/dist/

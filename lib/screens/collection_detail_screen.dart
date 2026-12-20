@@ -20,7 +20,21 @@ import 'video_player_screen.dart';
 
 class CollectionDetailScreen extends StatefulWidget {
   final String relPath;
-  const CollectionDetailScreen({super.key, required this.relPath});
+  final bool embeddedInDesktop;
+  final VoidCallback? onBack;
+  final ValueChanged<String>? onOpenCollection;
+  final ValueChanged<String>? onNavigateBranch;
+  final ValueChanged<String>? onRenamed;
+
+  const CollectionDetailScreen({
+    super.key,
+    required this.relPath,
+    this.embeddedInDesktop = false,
+    this.onBack,
+    this.onOpenCollection,
+    this.onNavigateBranch,
+    this.onRenamed,
+  });
 
   @override
   State<CollectionDetailScreen> createState() => _CollectionDetailScreenState();
@@ -42,6 +56,19 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
   }
 
   @override
+  void didUpdateWidget(covariant CollectionDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.relPath != widget.relPath) {
+      _relPath = widget.relPath;
+      _dirKeys.clear();
+      _expandedDirs.clear();
+      if (_scrollCtrl.hasClients) {
+        _scrollCtrl.jumpTo(0);
+      }
+    }
+  }
+
+  @override
   void dispose() {
     _scrollCtrl.dispose();
     super.dispose();
@@ -49,6 +76,16 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
 
   void _navigateToPath(String path) {
     final state = context.read<AppState>();
+    if (widget.embeddedInDesktop) {
+      if (path.isEmpty) {
+        widget.onNavigateBranch?.call('');
+      } else if (state.catalog?.nodeIndex.containsKey(path) == true) {
+        widget.onOpenCollection?.call(path);
+      } else {
+        widget.onNavigateBranch?.call(path);
+      }
+      return;
+    }
     if (path.isEmpty) {
       Navigator.of(context).popUntil((r) => r.isFirst);
       return;
@@ -95,6 +132,9 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
       setState(() {
         if (newRel.isNotEmpty) _relPath = newRel;
       });
+      if (newRel.isNotEmpty) {
+        widget.onRenamed?.call(newRel);
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('已重命名为：$nextName')),
       );
@@ -120,7 +160,11 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('已删除合集：${node.name}')),
       );
-      Navigator.of(context).pop();
+      if (widget.embeddedInDesktop) {
+        widget.onBack?.call();
+      } else {
+        Navigator.of(context).pop();
+      }
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('删除失败：$e')));
@@ -201,6 +245,36 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
     final node = state.catalog?.nodeIndex[_relPath];
 
     if (node == null) {
+      if (widget.embeddedInDesktop) {
+        return Column(
+          children: [
+            Container(
+              height: 46,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              decoration: const BoxDecoration(
+                color: AppColors.panel,
+                border: Border(bottom: BorderSide(color: AppColors.border)),
+              ),
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: '返回',
+                    icon: const Icon(Icons.arrow_back_rounded, size: 20),
+                    onPressed: widget.onBack,
+                  ),
+                  const SizedBox(width: 4),
+                  const Text('合集详情', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                ],
+              ),
+            ),
+            const Expanded(
+              child: Center(
+                child: Text('未找到该合集（可能已被删除或重命名）', style: TextStyle(color: AppColors.muted)),
+              ),
+            ),
+          ],
+        );
+      }
       return Scaffold(
         appBar: AppBar(title: const Text('合集详情')),
         body: const Center(
@@ -222,80 +296,44 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
     final crumbs = node.relPath.split('/').where((s) => s.isNotEmpty).toList();
     final galImages = node.galleryImageRelPaths;
 
-    return Scaffold(
-      key: _scaffoldKey,
-      drawer: DirectoryTreeDrawer(
-        currentPath: node.relPath,
-        onSelectPath: _navigateToPath,
-      ),
-      appBar: AppBar(
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_rounded),
-          onPressed: () => Navigator.of(context).pop(),
-        ),
-        title: Text(
-          node.name,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-        actions: [
-          IconButton(
-            tooltip: '目录树',
-            icon: const Icon(Icons.account_tree_outlined),
-            onPressed: () => _scaffoldKey.currentState?.openDrawer(),
-          ),
-          IconButton(
-            tooltip: state.blurCovers ? '关闭封面模糊' : '开启封面模糊',
-            icon: Icon(
-              state.blurCovers ? Icons.visibility_off_outlined : Icons.visibility_outlined,
-              color: state.blurCovers ? AppColors.green : AppColors.muted,
-            ),
-            onPressed: state.toggleBlurCovers,
-          ),
-          IconButton(
-            tooltip: state.detailGridMode ? '切换列表视图' : '切换网格视图',
-            icon: Icon(state.detailGridMode ? Icons.view_list_rounded : Icons.grid_view_rounded),
-            onPressed: () => state.setDetailGridMode(!state.detailGridMode),
-          ),
-          PopupMenuButton<String>(
-            onSelected: (v) {
-              if (v == 'copy') {
-                Clipboard.setData(ClipboardData(text: node.winPath));
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('已复制 PC 路径：${node.winPath}')),
-                );
-              } else if (v == 'explorer') {
-                SystemChannel.openInExplorer(state.resolveLocalPath(node.relPath));
-              } else if (v == 'sync') {
-                _syncDir(node);
-              } else if (v == 'rename') {
-                _renameCollection(node);
-              } else if (v == 'delete') {
-                _deleteCollection(node);
-              }
-            },
-            itemBuilder: (_) => [
-              if (state.isDesktopHost)
-                const PopupMenuItem(value: 'explorer', child: Text('在资源管理器中打开')),
-              const PopupMenuItem(value: 'sync', child: Text('同步目录明细')),
-              const PopupMenuItem(value: 'copy', child: Text('复制 PC 路径')),
-              if (!state.readOnlyMode) ...[
-                const PopupMenuDivider(),
-                const PopupMenuItem(value: 'rename', child: Text('重命名合集')),
-                const PopupMenuItem(
-                  value: 'delete',
-                  child: Text('删除合集文件夹', style: TextStyle(color: AppColors.danger)),
-                ),
-              ],
-            ],
+    final overflowMenu = PopupMenuButton<String>(
+      onSelected: (v) {
+        if (v == 'copy') {
+          Clipboard.setData(ClipboardData(text: node.winPath));
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('已复制 PC 路径：${node.winPath}')),
+          );
+        } else if (v == 'explorer') {
+          SystemChannel.openInExplorer(state.resolveLocalPath(node.relPath));
+        } else if (v == 'sync') {
+          _syncDir(node);
+        } else if (v == 'rename') {
+          _renameCollection(node);
+        } else if (v == 'delete') {
+          _deleteCollection(node);
+        }
+      },
+      itemBuilder: (_) => [
+        if (state.isDesktopHost)
+          const PopupMenuItem(value: 'explorer', child: Text('在资源管理器中打开')),
+        const PopupMenuItem(value: 'sync', child: Text('同步目录明细')),
+        const PopupMenuItem(value: 'copy', child: Text('复制 PC 路径')),
+        if (!state.readOnlyMode) ...[
+          const PopupMenuDivider(),
+          const PopupMenuItem(value: 'rename', child: Text('重命名合集')),
+          const PopupMenuItem(
+            value: 'delete',
+            child: Text('删除合集文件夹', style: TextStyle(color: AppColors.danger)),
           ),
         ],
-      ),
-      body: RefreshIndicator(
-        onRefresh: () => _syncDir(node),
-        child: CustomScrollView(
-          controller: _scrollCtrl,
-          slivers: [
+      ],
+    );
+
+    final scrollBody = RefreshIndicator(
+      onRefresh: () => _syncDir(node),
+      child: CustomScrollView(
+        controller: _scrollCtrl,
+        slivers: [
             // Breadcrumbs bar
             SliverToBoxAdapter(
               child: Container(
@@ -490,11 +528,7 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
                       final kid = node.children[i];
                       return InkWell(
                         borderRadius: BorderRadius.circular(12),
-                        onTap: () => Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (_) => CollectionDetailScreen(relPath: kid.relPath),
-                          ),
-                        ),
+                        onTap: () => _navigateToPath(kid.relPath),
                         child: Container(
                           decoration: BoxDecoration(
                             color: AppColors.card,
@@ -699,7 +733,92 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
             const SliverToBoxAdapter(child: SizedBox(height: 36)),
           ],
         ),
+    );
+
+    if (widget.embeddedInDesktop) {
+      return Column(
+        children: [
+          Container(
+            height: 46,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            decoration: const BoxDecoration(
+              color: AppColors.panel,
+              border: Border(bottom: BorderSide(color: AppColors.border)),
+            ),
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: '返回',
+                  icon: const Icon(Icons.arrow_back_rounded, size: 20),
+                  onPressed: widget.onBack,
+                ),
+                const SizedBox(width: 4),
+                const Icon(Icons.folder_open_rounded, size: 18, color: AppColors.accent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    node.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                  ),
+                ),
+                IconButton(
+                  tooltip: state.detailGridMode ? '切换列表视图' : '切换网格视图',
+                  icon: Icon(
+                    state.detailGridMode ? Icons.view_list_rounded : Icons.grid_view_rounded,
+                    size: 20,
+                  ),
+                  onPressed: () => state.setDetailGridMode(!state.detailGridMode),
+                ),
+                overflowMenu,
+              ],
+            ),
+          ),
+          Expanded(child: scrollBody),
+        ],
+      );
+    }
+
+    return Scaffold(
+      key: _scaffoldKey,
+      drawer: DirectoryTreeDrawer(
+        currentPath: node.relPath,
+        onSelectPath: _navigateToPath,
       ),
+      appBar: AppBar(
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back_rounded),
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+        title: Text(
+          node.name,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        actions: [
+          IconButton(
+            tooltip: '目录树',
+            icon: const Icon(Icons.account_tree_outlined),
+            onPressed: () => _scaffoldKey.currentState?.openDrawer(),
+          ),
+          IconButton(
+            tooltip: state.blurCovers ? '关闭封面模糊' : '开启封面模糊',
+            icon: Icon(
+              state.blurCovers ? Icons.visibility_off_outlined : Icons.visibility_outlined,
+              color: state.blurCovers ? AppColors.green : AppColors.muted,
+            ),
+            onPressed: state.toggleBlurCovers,
+          ),
+          IconButton(
+            tooltip: state.detailGridMode ? '切换列表视图' : '切换网格视图',
+            icon: Icon(state.detailGridMode ? Icons.view_list_rounded : Icons.grid_view_rounded),
+            onPressed: () => state.setDetailGridMode(!state.detailGridMode),
+          ),
+          overflowMenu,
+        ],
+      ),
+      body: scrollBody,
     );
   }
 

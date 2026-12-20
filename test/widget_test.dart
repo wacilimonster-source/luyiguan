@@ -2,13 +2,19 @@ import 'dart:io';
 
 import 'package:av_pocket/models/catalog_models.dart';
 import 'package:av_pocket/models/server_profile.dart';
+import 'package:av_pocket/screens/collection_detail_screen.dart';
+import 'package:av_pocket/screens/desktop_shell.dart';
 import 'package:av_pocket/server/local_library_scanner.dart';
 import 'package:av_pocket/server/local_media_store.dart';
 import 'package:av_pocket/services/update_service.dart';
+import 'package:av_pocket/state/app_state.dart';
 import 'package:av_pocket/utils/formatters.dart';
 import 'package:av_pocket/utils/media_sort.dart';
 import 'package:av_pocket/widgets/qr_code_widget.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   group('PairUriPayload', () {
@@ -170,6 +176,136 @@ void main() {
       expect(info.assetSize, 12345678);
       expect(info.downloadUrl, contains('AV_Pocket-v1.2.3.apk'));
       expect(info.releaseNotes, 'New player improvements');
+    });
+
+    test('parseGithubRelease with preferWindowsAsset picks .exe over .apk', () {
+      final info = UpdateService.parseGithubRelease(
+        {
+          'tag_name': 'v1.2.4',
+          'body': 'Windows single exe',
+          'html_url': 'https://github.com/wacilimonster-source/luyiguan/releases/tag/v1.2.4',
+          'assets': [
+            {
+              'name': 'AV_Pocket-v1.2.4.apk',
+              'browser_download_url': 'https://example.com/AV_Pocket-v1.2.4.apk',
+              'size': 111,
+            },
+            {
+              'name': 'AV_Pocket-windows-v1.2.4.exe',
+              'browser_download_url': 'https://example.com/AV_Pocket-windows-v1.2.4.exe',
+              'size': 222,
+            },
+          ],
+        },
+        currentVersion: '1.1.0',
+        currentBuild: 2,
+        preferWindowsAsset: true,
+      );
+      expect(info, isNotNull);
+      expect(info!.downloadUrl, contains('AV_Pocket-windows-v1.2.4.exe'));
+      expect(info.assetSize, 222);
+    });
+  });
+
+  group('DesktopShell persistent tree', () {
+    testWidgets('keeps left directory tree visible after selecting a collection', (tester) async {
+      SharedPreferences.setMockInitialValues({'avp.update.last_check_ms': DateTime.now().millisecondsSinceEpoch});
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final state = AppState();
+      state.initialized = true;
+      state.catalog = CatalogData.fromJson({
+        'ok': true,
+        'version': 10,
+        'stats': {'cols': 2, 'subs': 0, 'vids': 2, 'imgs': 0, 'other': 0, 'size': 2048, 'size_str': '2 KB'},
+        'groups': [
+          {'key': 'all', 'label': '全部'},
+          {'key': 'jav', 'label': '01_JAV番号'},
+        ],
+        'tree': {
+          'name': 'F:\\AV',
+          'path': '',
+          'ncol': 2,
+          'nchild': 2,
+          'size': 2048,
+          'children': [
+            {
+              'name': '01_JAV番号',
+              'path': '01_JAV番号',
+              'ncol': 2,
+              'nchild': 2,
+              'size': 2048,
+              'children': [
+                {'name': 'ColAlpha', 'path': '01_JAV番号/ColAlpha', 'ncol': 1, 'nchild': 0, 'size': 1024, 'children': []},
+                {'name': 'ColBeta', 'path': '01_JAV番号/ColBeta', 'ncol': 1, 'nchild': 0, 'size': 1024, 'children': []},
+              ],
+            }
+          ],
+        },
+        'data': [
+          {
+            'name': 'ColAlpha',
+            'group': 'jav',
+            'group_label': '01_JAV番号',
+            'rel_path': '01_JAV番号/ColAlpha',
+            'win_path': r'F:\AV\01_JAV番号\ColAlpha',
+            'vids': 1,
+            'imgs': 0,
+            'size': 1024,
+            'files': [['a.mp4', 1024]],
+            'children': [],
+          },
+          {
+            'name': 'ColBeta',
+            'group': 'jav',
+            'group_label': '01_JAV番号',
+            'rel_path': '01_JAV番号/ColBeta',
+            'win_path': r'F:\AV\01_JAV番号\ColBeta',
+            'vids': 1,
+            'imgs': 0,
+            'size': 1024,
+            'files': [['b.mp4', 1024]],
+            'children': [],
+          },
+        ],
+      });
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<AppState>.value(
+          value: state,
+          child: const MaterialApp(home: DesktopShell()),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Tree is visible initially
+      expect(find.text('目录导航'), findsOneWidget);
+      expect(find.text('ColAlpha'), findsWidgets);
+
+      // Tap ColAlpha in the tree (first occurrence is inside the left sidebar tree)
+      await tester.tap(find.text('ColAlpha').first);
+      await tester.pumpAndSettle();
+
+      // Left directory tree must STILL be visible, and detail view is embedded on the right
+      expect(find.text('目录导航'), findsOneWidget);
+      expect(find.text('ColBeta'), findsOneWidget);
+      expect(find.byType(CollectionDetailScreen), findsOneWidget);
+
+      // Switching directly to ColBeta from the left tree updates embedded view without hiding tree
+      await tester.tap(find.text('ColBeta').first);
+      await tester.pumpAndSettle();
+      expect(find.text('目录导航'), findsOneWidget);
+      expect(find.byType(CollectionDetailScreen), findsOneWidget);
+      expect(find.text('b.mp4'), findsOneWidget);
+
+      // Switching sidebar nav tab keeps directory tree visible too
+      await tester.tap(find.text('设置与更新'));
+      await tester.pumpAndSettle();
+      expect(find.text('目录导航'), findsOneWidget);
+      expect(find.text('ColAlpha'), findsOneWidget);
+      expect(find.text('ColBeta'), findsOneWidget);
     });
   });
 

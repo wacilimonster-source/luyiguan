@@ -29,6 +29,7 @@ class _DesktopShellState extends State<DesktopShell> {
   bool _sidebarExpanded = true;
   bool _autoUpdateChecked = false;
   final Set<String> _treeExpanded = {'01_JAV番号', '02_国产合集', '03_图片写真'};
+  final List<String> _detailStack = [];
   final FocusNode _shellFocus = FocusNode();
 
   @override
@@ -55,15 +56,67 @@ class _DesktopShellState extends State<DesktopShell> {
     await showUpdateDialog(context, info);
   }
 
+  void _expandAncestors(String path) {
+    if (path.isEmpty) return;
+    final parts = path.split('/').where((s) => s.isNotEmpty).toList();
+    var acc = '';
+    for (var i = 0; i < parts.length - 1; i++) {
+      acc = acc.isEmpty ? parts[i] : '$acc/${parts[i]}';
+      _treeExpanded.add(acc);
+    }
+  }
+
+  void _openCollection(String relPath, {bool replaceStack = false}) {
+    if (relPath.isEmpty) {
+      _openBranch('');
+      return;
+    }
+    setState(() {
+      _expandAncestors(relPath);
+      if (replaceStack) {
+        _detailStack
+          ..clear()
+          ..add(relPath);
+      } else if (_detailStack.isEmpty || _detailStack.last != relPath) {
+        _detailStack.add(relPath);
+      }
+    });
+  }
+
+  void _openBranch(String branchPath) {
+    context.read<AppState>().setBranchFilter(branchPath);
+    setState(() {
+      _detailStack.clear();
+      _navIndex = 0;
+      if (branchPath.isNotEmpty) {
+        _expandAncestors(branchPath);
+        _treeExpanded.add(branchPath);
+      }
+    });
+  }
+
+  void _popDetail() {
+    if (_detailStack.isEmpty) return;
+    setState(() => _detailStack.removeLast());
+  }
+
   void _openSearch() {
     Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const SearchScreen()),
+      MaterialPageRoute(
+        builder: (searchCtx) => SearchScreen(
+          onOpenCollection: (rel) {
+            Navigator.of(searchCtx).pop();
+            _openCollection(rel);
+          },
+        ),
+      ),
     );
   }
 
   KeyEventResult _handleShortcut(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final ctrl = HardwareKeyboard.instance.isControlPressed;
+    final alt = HardwareKeyboard.instance.isAltPressed;
     if (ctrl && event.logicalKey == LogicalKeyboardKey.keyF) {
       _openSearch();
       return KeyEventResult.handled;
@@ -72,18 +125,24 @@ class _DesktopShellState extends State<DesktopShell> {
       context.read<AppState>().rescanLibrary();
       return KeyEventResult.handled;
     }
+    if (_detailStack.isNotEmpty &&
+        (event.logicalKey == LogicalKeyboardKey.escape ||
+            (alt && event.logicalKey == LogicalKeyboardKey.arrowLeft))) {
+      _popDetail();
+      return KeyEventResult.handled;
+    }
     return KeyEventResult.ignored;
   }
 
   void _onTreeNodeTap(TreeNode node) {
     final state = context.read<AppState>();
     if (state.catalog?.nodeIndex.containsKey(node.path) == true) {
-      Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => CollectionDetailScreen(relPath: node.path)),
-      );
+      if (node.children.isNotEmpty) {
+        _treeExpanded.add(node.path);
+      }
+      _openCollection(node.path, replaceStack: true);
     } else {
-      state.setBranchFilter(node.path);
-      setState(() => _navIndex = 0);
+      _openBranch(node.path);
     }
   }
 
@@ -171,33 +230,50 @@ class _DesktopShellState extends State<DesktopShell> {
                   _navItem(5, Icons.qr_code_2_rounded, '手机互联'),
                   _navItem(6, Icons.settings_rounded, '设置与更新'),
 
-                  if (_sidebarExpanded && _navIndex == 0 && state.catalog != null) ...[
+                  if (_sidebarExpanded && state.catalog != null) ...[
                     const Divider(),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(14, 10, 10, 4),
-                      child: Row(
-                        children: [
-                          const Text(
-                            '目录导航',
-                            style: TextStyle(color: AppColors.muted, fontSize: 11.5, fontWeight: FontWeight.w600),
-                          ),
-                          const Spacer(),
-                          if (state.activeBranchFilter.isNotEmpty)
-                            InkWell(
-                              onTap: () => state.setBranchFilter(''),
-                              child: const Text(
-                                '全部',
-                                style: TextStyle(color: AppColors.accent, fontSize: 11),
+                    Builder(
+                      builder: (_) {
+                        final activeTreePath = _detailStack.isNotEmpty
+                            ? _detailStack.last
+                            : state.activeBranchFilter;
+                        return Column(
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(14, 8, 10, 4),
+                              child: Row(
+                                children: [
+                                  const Text(
+                                    '目录导航',
+                                    style: TextStyle(color: AppColors.muted, fontSize: 11.5, fontWeight: FontWeight.w600),
+                                  ),
+                                  const Spacer(),
+                                  if (activeTreePath.isNotEmpty)
+                                    InkWell(
+                                      onTap: () => _openBranch(''),
+                                      child: const Text(
+                                        '全部',
+                                        style: TextStyle(color: AppColors.accent, fontSize: 11),
+                                      ),
+                                    ),
+                                ],
                               ),
                             ),
-                        ],
-                      ),
+                          ],
+                        );
+                      },
                     ),
                     Expanded(
                       child: ListView(
                         padding: const EdgeInsets.symmetric(vertical: 4),
                         children: state.catalog!.tree.children
-                            .map((n) => _buildTreeRow(n, 0, state.activeBranchFilter))
+                            .map((n) => _buildTreeRow(
+                                  n,
+                                  0,
+                                  _detailStack.isNotEmpty
+                                      ? _detailStack.last
+                                      : state.activeBranchFilter,
+                                ))
                             .toList(),
                       ),
                     ),
@@ -323,23 +399,40 @@ class _DesktopShellState extends State<DesktopShell> {
                     ),
                   ),
 
-                  // Active View
+                  // Active View (collection detail stays embedded so left tree never hides)
                   Expanded(
-                    child: IndexedStack(
-                      index: _navIndex,
-                      children: [
-                        LibraryTab(
-                          onOpenDrawer: () => setState(() => _sidebarExpanded = !_sidebarExpanded),
-                          desktopMode: true,
-                        ),
-                        const AllVideosTab(),
-                        _buildAlbumsView(state),
-                        const HistoryTab(),
-                        const FavoritesTab(),
-                        const LanHostTab(),
-                        const SettingsTab(),
-                      ],
-                    ),
+                    child: _detailStack.isNotEmpty
+                        ? CollectionDetailScreen(
+                            relPath: _detailStack.last,
+                            embeddedInDesktop: true,
+                            onBack: _popDetail,
+                            onOpenCollection: (p) => _openCollection(p),
+                            onNavigateBranch: _openBranch,
+                            onRenamed: (newRel) {
+                              setState(() {
+                                if (_detailStack.isNotEmpty) {
+                                  _detailStack[_detailStack.length - 1] = newRel;
+                                }
+                                _expandAncestors(newRel);
+                              });
+                            },
+                          )
+                        : IndexedStack(
+                            index: _navIndex,
+                            children: [
+                              LibraryTab(
+                                onOpenDrawer: () => setState(() => _sidebarExpanded = !_sidebarExpanded),
+                                desktopMode: true,
+                                onOpenCollection: (p) => _openCollection(p),
+                              ),
+                              AllVideosTab(onOpenCollection: (p) => _openCollection(p)),
+                              _buildAlbumsView(state),
+                              HistoryTab(onOpenCollection: (p) => _openCollection(p)),
+                              FavoritesTab(onOpenCollection: (p) => _openCollection(p)),
+                              const LanHostTab(),
+                              const SettingsTab(),
+                            ],
+                          ),
                   ),
                 ],
               ),
@@ -351,9 +444,9 @@ class _DesktopShellState extends State<DesktopShell> {
   }
 
   Widget _navItem(int idx, IconData icon, String label) {
-    final active = _navIndex == idx;
+    final active = _detailStack.isEmpty && _navIndex == idx;
     return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
       decoration: BoxDecoration(
         color: active ? AppColors.accent.withValues(alpha: 0.16) : Colors.transparent,
         borderRadius: BorderRadius.circular(10),
@@ -361,11 +454,14 @@ class _DesktopShellState extends State<DesktopShell> {
       ),
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
-        onTap: () => setState(() => _navIndex = idx),
+        onTap: () => setState(() {
+          _detailStack.clear();
+          _navIndex = idx;
+        }),
         child: Padding(
           padding: EdgeInsets.symmetric(
             horizontal: _sidebarExpanded ? 12 : 0,
-            vertical: 10,
+            vertical: 7,
           ),
           child: Row(
             mainAxisAlignment: _sidebarExpanded ? MainAxisAlignment.start : MainAxisAlignment.center,
@@ -405,12 +501,21 @@ class _DesktopShellState extends State<DesktopShell> {
         InkWell(
           onTap: () => _onTreeNodeTap(node),
           child: Container(
-            padding: EdgeInsets.fromLTRB(8.0 + depth.clamp(0, 4) * 12.0, 5, 10, 5),
-            color: active ? AppColors.accent.withValues(alpha: 0.14) : Colors.transparent,
+            padding: EdgeInsets.fromLTRB(6.0 + depth.clamp(0, 4) * 12.0, 4, 10, 4),
+            decoration: BoxDecoration(
+              color: active ? AppColors.accent.withValues(alpha: 0.16) : Colors.transparent,
+              border: Border(
+                left: BorderSide(
+                  color: active ? AppColors.accent : Colors.transparent,
+                  width: 3,
+                ),
+              ),
+            ),
             child: Row(
               children: [
                 if (hasKids)
-                  GestureDetector(
+                  InkWell(
+                    borderRadius: BorderRadius.circular(4),
                     onTap: () {
                       setState(() {
                         if (open) {
@@ -420,15 +525,18 @@ class _DesktopShellState extends State<DesktopShell> {
                         }
                       });
                     },
-                    child: Icon(
-                      open ? Icons.keyboard_arrow_down_rounded : Icons.keyboard_arrow_right_rounded,
-                      size: 16,
-                      color: AppColors.muted,
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(
+                        open ? Icons.keyboard_arrow_down_rounded : Icons.keyboard_arrow_right_rounded,
+                        size: 16,
+                        color: AppColors.muted,
+                      ),
                     ),
                   )
                 else
-                  const SizedBox(width: 16),
-                const SizedBox(width: 4),
+                  const SizedBox(width: 24),
+                const SizedBox(width: 2),
                 Expanded(
                   child: Text(
                     node.name,
@@ -473,9 +581,7 @@ class _DesktopShellState extends State<DesktopShell> {
         final col = albums[i];
         return InkWell(
           borderRadius: BorderRadius.circular(12),
-          onTap: () => Navigator.of(context).push(
-            MaterialPageRoute(builder: (_) => CollectionDetailScreen(relPath: col.relPath)),
-          ),
+          onTap: () => _openCollection(col.relPath),
           child: Container(
             decoration: BoxDecoration(
               color: AppColors.card,

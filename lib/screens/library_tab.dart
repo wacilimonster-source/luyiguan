@@ -16,11 +16,26 @@ import 'search_screen.dart';
 class LibraryTab extends StatelessWidget {
   final VoidCallback onOpenDrawer;
   final bool desktopMode;
+  final ValueChanged<String>? onOpenCollection;
   const LibraryTab({
     super.key,
     required this.onOpenDrawer,
     this.desktopMode = false,
+    this.onOpenCollection,
   });
+
+  void _openCollection(BuildContext context, String relPath) {
+    final cb = onOpenCollection;
+    if (cb != null) {
+      cb(relPath);
+    } else {
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => CollectionDetailScreen(relPath: relPath),
+        ),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -267,11 +282,7 @@ class LibraryTab extends StatelessWidget {
       },
       child: InkWell(
       borderRadius: BorderRadius.circular(12),
-      onTap: () => Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => CollectionDetailScreen(relPath: item.relPath),
-        ),
-      ),
+      onTap: () => _openCollection(context, item.relPath),
       onLongPress: () => _showCollectionMenu(context, item, state),
       child: Container(
         decoration: BoxDecoration(
@@ -368,9 +379,7 @@ class LibraryTab extends StatelessWidget {
     );
     if (chosen == null || !context.mounted) return;
     if (chosen == 'open') {
-      Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => CollectionDetailScreen(relPath: item.relPath)),
-      );
+      _openCollection(context, item.relPath);
     } else if (chosen == 'explorer') {
       SystemChannel.openInExplorer(state.resolveLocalPath(item.relPath));
     } else if (chosen == 'fav') {
@@ -405,11 +414,7 @@ class LibraryTab extends StatelessWidget {
       margin: const EdgeInsets.only(bottom: 10),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: () => Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (_) => CollectionDetailScreen(relPath: item.relPath),
-          ),
-        ),
+        onTap: () => _openCollection(context, item.relPath),
         onLongPress: () => _showCollectionMenu(context, item, state),
         child: Padding(
           padding: const EdgeInsets.all(10),
