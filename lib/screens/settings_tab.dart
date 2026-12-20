@@ -296,6 +296,22 @@ class _SettingsTabState extends State<SettingsTab> {
                   value: state.autoPlayNext,
                   onChanged: state.setAutoPlayNext,
                 ),
+                if (!state.isDesktopHost) ...[
+                  const Divider(),
+                  SwitchListTile(
+                    secondary: const Icon(
+                      Icons.screen_rotation_alt_rounded,
+                      color: AppColors.accent,
+                    ),
+                    title: const Text('播放时默认横屏'),
+                    subtitle: const Text(
+                      '开启后横屏视频自动切换为横屏；关闭时保持当前方向，可随时手动旋转',
+                      style: TextStyle(color: AppColors.muted, fontSize: 12),
+                    ),
+                    value: state.autoLandscapePlayback,
+                    onChanged: state.setAutoLandscapePlayback,
+                  ),
+                ],
               ],
             ),
           ),

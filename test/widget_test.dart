@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:av_pocket/main.dart' show parseLanPortArg, parseMediaRootArg;
 import 'package:av_pocket/models/catalog_models.dart';
 import 'package:av_pocket/models/server_profile.dart';
 import 'package:av_pocket/screens/collection_detail_screen.dart';
@@ -15,6 +17,7 @@ import 'package:av_pocket/utils/formatters.dart';
 import 'package:av_pocket/utils/media_sort.dart';
 import 'package:av_pocket/widgets/qr_code_widget.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -604,5 +607,145 @@ void main() {
       expect(deviceCfg.vo, isNull);
       expect(deviceCfg.hwdec, isNull);
     });
+
+    test('parseMediaRootArg and parseLanPortArg prefer the last passed value', () {
+      expect(
+        parseMediaRootArg([
+          '--media-root=F:\\AV',
+          '--media-root=C:\\Temp\\fixture',
+        ]),
+        r'C:\Temp\fixture',
+      );
+      expect(
+        parseMediaRootArg([
+          '--media-root',
+          r'F:\AV',
+          '--media-root',
+          r'D:\Isolated',
+        ]),
+        r'D:\Isolated',
+      );
+      expect(
+        parseLanPortArg(['--lan-port=8765', '--lan-port', '18769']),
+        18769,
+      );
+      expect(parseMediaRootArg(['--other=1']), isNull);
+    });
+
+    testWidgets(
+      'ImageViewerScreen handles Escape even after tapping slideshow button',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final appState = AppState();
+        await tester.pumpWidget(
+          ChangeNotifierProvider<AppState>.value(
+            value: appState,
+            child: MaterialApp(
+              theme: buildAppTheme(),
+              home: Builder(
+                builder: (ctx) => Scaffold(
+                  body: ElevatedButton(
+                    onPressed: () {
+                      Navigator.of(ctx).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const ImageViewerScreen(
+                            relPaths: ['a/1.jpg', 'a/2.jpg'],
+                            recordViews: false,
+                            allowDelete: false,
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('打开图片'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('打开图片'));
+        await tester.pumpAndSettle();
+        expect(find.byType(ImageViewerScreen), findsOneWidget);
+
+        await tester.tap(find.byTooltip('幻灯片'));
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(find.byType(ImageViewerScreen), findsNothing);
+      },
+    );
+
+    test(
+      'UpdateService.downloadAndInstall aborts mid-stream download and deletes partial APK',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          final tempDir = await Directory.systemTemp.createTemp('avp_upd_test_');
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          final holdOpen = Completer<void>();
+          server.listen((req) async {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.contentLength = 10 * 1024 * 1024;
+            req.response.add(List<int>.filled(64 * 1024, 0x41));
+            await req.response.flush();
+            await holdOpen.future.timeout(
+              const Duration(seconds: 5),
+              onTimeout: () {},
+            );
+            try {
+              await req.response.close();
+            } catch (_) {}
+          });
+
+          try {
+            final token = UpdateCancelToken();
+            var receivedBytes = 0;
+            final res = await UpdateService.downloadAndInstall(
+              UpdateInfo(
+                currentVersion: '1.1.1',
+                currentBuild: 3,
+                latestVersion: '1.1.2',
+                latestBuild: 4,
+                hasUpdate: true,
+                source: 'lan',
+                releaseNotes: '',
+                downloadUrl: 'http://127.0.0.1:${server.port}/test.apk',
+                htmlUrl: 'https://example.com',
+                assetSize: 10 * 1024 * 1024,
+                publishedAt: '',
+              ),
+              cancelToken: token,
+              downloadDirOverride: tempDir,
+              onProgress: (received, _) {
+                receivedBytes = received;
+                if (received > 0 && !token.isCancelled) {
+                  token.cancel();
+                }
+              },
+            );
+            expect(res, isFalse);
+            expect(receivedBytes, greaterThan(0));
+            final remaining = tempDir
+                .listSync()
+                .whereType<File>()
+                .where((f) => f.path.toLowerCase().endsWith('.apk'))
+                .toList();
+            expect(remaining, isEmpty);
+          } finally {
+            if (!holdOpen.isCompleted) holdOpen.complete();
+            await server.close(force: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          }
+        }, _RealHttpOverrides());
+      },
+    );
   });
+}
+
+class _RealHttpOverrides extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    return super.createHttpClient(context)..findProxy = (_) => 'DIRECT';
+  }
 }

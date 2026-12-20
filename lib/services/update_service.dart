@@ -266,17 +266,24 @@ class UpdateService {
     UpdateInfo info, {
     required void Function(int received, int total) onProgress,
     UpdateCancelToken? cancelToken,
+    Directory? downloadDirOverride,
   }) async {
     if (cancelToken?.isCancelled == true) return false;
-    if (Platform.isWindows || info.downloadUrl.isEmpty) {
-      return SystemChannel.openUrl(
-        info.downloadUrl.isNotEmpty ? info.downloadUrl : info.htmlUrl,
-      );
+    if (downloadDirOverride == null) {
+      if (Platform.isWindows || info.downloadUrl.isEmpty) {
+        return SystemChannel.openUrl(
+          info.downloadUrl.isNotEmpty ? info.downloadUrl : info.htmlUrl,
+        );
+      }
+    } else if (info.downloadUrl.isEmpty) {
+      return false;
     }
 
-    final filesDir = await getApplicationSupportDirectory();
+    final updDir = downloadDirOverride ??
+        Directory(
+          '${(await getApplicationSupportDirectory()).path}${Platform.pathSeparator}updates',
+        );
     if (cancelToken?.isCancelled == true) return false;
-    final updDir = Directory('${filesDir.path}${Platform.pathSeparator}updates');
     if (!await updDir.exists()) {
       await updDir.create(recursive: true);
     } else {

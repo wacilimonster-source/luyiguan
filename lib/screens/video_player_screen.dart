@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -59,6 +60,17 @@ String resolveCodecLabel(
   return fallback;
 }
 
+/// Automatic playback orientation is strictly opt-in. With the default
+/// setting, only the user (by rotating the device or tapping the rotate
+/// button) may change the screen direction.
+bool shouldAutoOrientForPlayback({
+  required bool autoLandscapePlayback,
+  required int videoWidth,
+  required int videoHeight,
+}) {
+  return autoLandscapePlayback && videoWidth > 0 && videoHeight > 0;
+}
+
 /// Selects the Android [VideoControllerConfiguration] for media_kit.
 /// Emulators (and devices where vo=gpu EGL init fails) use mediacodec_embed
 /// direct-to-Surface rendering; physical devices default to vo=gpu.
@@ -83,6 +95,30 @@ class VideoPlayerScreen extends StatefulWidget {
     required this.queue,
     this.initialIndex = 0,
   });
+
+  /// A lightweight fade avoids the default Android zoom transition flashing
+  /// the list behind the opaque video surface when playback starts or ends.
+  static PageRoute<void> route({
+    required List<FileEntry> queue,
+    int initialIndex = 0,
+  }) {
+    return PageRouteBuilder<void>(
+      transitionDuration: const Duration(milliseconds: 220),
+      reverseTransitionDuration: const Duration(milliseconds: 180),
+      pageBuilder: (_, __, ___) => VideoPlayerScreen(
+        queue: queue,
+        initialIndex: initialIndex,
+      ),
+      transitionsBuilder: (_, animation, __, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return FadeTransition(opacity: curved, child: child);
+      },
+    );
+  }
 
   @override
   State<VideoPlayerScreen> createState() => _VideoPlayerScreenState();
@@ -126,7 +162,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   bool _locked = false;
   bool _viewRecordedForCurrent = false;
   bool _autoRotatedForCurrent = false;
-  bool _isLandscape = false;
+  bool _orientationLocked = false;
+  bool? _enteredPortrait;
+  bool _leaving = false;
+  bool _finalProgressReported = false;
+  bool _platformChromeRestored = false;
   bool _seekingBySlider = false;
   double _sliderValueSec = 0;
 
@@ -213,6 +253,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _scheduleHideControls();
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!Platform.isWindows) {
+      // Capture the orientation of the list we came from before the opt-in
+      // auto-landscape rotates the device. The first value wins.
+      _enteredPortrait ??=
+          MediaQuery.orientationOf(context) == Orientation.portrait;
+    }
+  }
+
   Future<void> _initAndroidPlayer() async {
     bool isEmu = false;
     try {
@@ -273,7 +324,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       if (Platform.isWindows) {
         await safeSet('hwdec', 'auto-safe');
       } else if (Platform.isAndroid) {
-        await safeSet('cache-on-disk', 'no');
         if (_useMediaCodecEmbed) {
           // vo=mediacodec_embed requires hwdec=mediacodec for all supported
           // codecs (including MPEG-4 AVI via c2.android.mpeg4.decoder).
@@ -289,6 +339,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           await safeSet('gpu-sw', 'yes');
         }
       }
+      await safeSet('cache-on-disk', 'no');
       await safeSet('demuxer-max-bytes', '67108864');
       await safeSet('demuxer-max-back-bytes', '16777216');
       await safeSet('network-timeout', '15');
@@ -313,7 +364,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         if (!mounted) return;
         final wasPlaying = _playing;
         setState(() => _playing = v);
-        if (wasPlaying && !v && _position.inSeconds >= 3) {
+        if (wasPlaying && !v && _position.inSeconds >= 3 && !_leaving) {
           _syncProgressNow();
         }
       }),
@@ -477,13 +528,20 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     if (!Platform.isAndroid) return;
     if (_autoRotatedForCurrent || _videoWidth <= 0 || _videoHeight <= 0) return;
     _autoRotatedForCurrent = true;
+    if (!shouldAutoOrientForPlayback(
+      autoLandscapePlayback: _appState.autoLandscapePlayback,
+      videoWidth: _videoWidth,
+      videoHeight: _videoHeight,
+    )) {
+      return;
+    }
     final landscape = _videoWidth >= _videoHeight;
     _applyOrientation(landscape);
   }
 
   void _applyOrientation(bool landscape) {
     if (!Platform.isAndroid) return;
-    _isLandscape = landscape;
+    _orientationLocked = true;
     if (landscape) {
       SystemChrome.setPreferredOrientations([
         DeviceOrientation.landscapeLeft,
@@ -500,7 +558,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _toggleDesktopFullscreen();
       return;
     }
-    _applyOrientation(!_isLandscape);
+    final isLandscape =
+        MediaQuery.orientationOf(context) == Orientation.landscape;
+    _applyOrientation(!isLandscape);
   }
 
   Future<void> _toggleDesktopFullscreen() async {
@@ -629,6 +689,84 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     );
   }
 
+  /// Publishes the final position while the opaque player still covers the
+  /// list. Updating AppState later (during route disposal) made progress
+  /// badges and "已看" markers visibly jump during the back transition.
+  void _reportFinalProgressBeforeExit() {
+    if (_finalProgressReported) return;
+    _finalProgressReported = true;
+    final cur = _current;
+    if (cur == null || _position.inSeconds < 2) return;
+    unawaited(
+      _appState.reportProgress(
+        viewKey: cur.viewKey,
+        positionSec: _position.inMilliseconds / 1000.0,
+        durationSec: _duration.inMilliseconds / 1000.0,
+        markViewed: _viewRecordedForCurrent,
+      ),
+    );
+  }
+
+  /// Restores brightness, system bars and sensor-driven orientation before
+  /// the player route is revealed as gone. If we forced landscape on a phone
+  /// that entered from portrait, wait (bounded) for the rotation to finish so
+  /// the list is not shown for a frame while the display is still sideways.
+  Future<void> _restorePlatformChrome({required bool waitForPortrait}) async {
+    if (_platformChromeRestored) return;
+    _platformChromeRestored = true;
+    if (Platform.isWindows) {
+      if (_desktopFullscreen) {
+        await SystemChannel.setFullscreen(false);
+        _desktopFullscreen = false;
+      }
+      return;
+    }
+    await SystemChannel.resetBrightness();
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    await SystemChrome.setPreferredOrientations([
+      DeviceOrientation.portraitUp,
+      DeviceOrientation.portraitDown,
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
+    if (!waitForPortrait) return;
+    final deadline = DateTime.now().add(const Duration(milliseconds: 600));
+    while (mounted && DateTime.now().isBefore(deadline)) {
+      final views = WidgetsBinding.instance.platformDispatcher.views;
+      if (views.isNotEmpty &&
+          views.first.physicalSize.height > views.first.physicalSize.width) {
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 16));
+    }
+  }
+
+  /// Coordinates a single smooth exit for hardware/system back, the in-player
+  /// back button, desktop Escape, and deletion of the last queued video.
+  Future<void> _leavePlayer() async {
+    if (_leaving) return;
+    _leaving = true;
+    _hideControlsTimer?.cancel();
+    _progressSyncTimer?.cancel();
+    _hudHideTimer?.cancel();
+    _resumeToastTimer?.cancel();
+    if (_playerReady) {
+      try {
+        await _player.pause();
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    _reportFinalProgressBeforeExit();
+    await _restorePlatformChrome(
+      waitForPortrait: _orientationLocked && (_enteredPortrait ?? false),
+    );
+    if (!mounted) return;
+    // Let updated progress badges/list layout settle behind the opaque route.
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    Navigator.of(context).pop();
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
@@ -648,7 +786,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     // reporting updates AppState synchronously, and notifying listeners while
     // this route is being unmounted triggers "widget tree was locked".
     final cur = _current;
-    if (cur != null && _position.inSeconds >= 2) {
+    if (!_finalProgressReported &&
+        cur != null &&
+        _position.inSeconds >= 2) {
+      _finalProgressReported = true;
       final report = (
         viewKey: cur.viewKey,
         pos: _position.inMilliseconds / 1000.0,
@@ -672,17 +813,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     if (_playerReady) {
       _player.dispose();
     }
-    if (Platform.isWindows) {
-      if (_desktopFullscreen) SystemChannel.setFullscreen(false);
-    } else {
-      SystemChannel.resetBrightness();
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-      SystemChrome.setPreferredOrientations([
-        DeviceOrientation.portraitUp,
-        DeviceOrientation.portraitDown,
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
-      ]);
+    if (!_platformChromeRestored) {
+      unawaited(_restorePlatformChrome(waitForPortrait: false));
     }
     super.dispose();
   }
@@ -789,7 +921,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       if (_desktopFullscreen) {
         _toggleDesktopFullscreen();
       } else {
-        Navigator.of(context).pop();
+        unawaited(_leavePlayer());
       }
       return KeyEventResult.handled;
     }
@@ -1248,7 +1380,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _queue.removeAt(_index);
       });
       if (_queue.isEmpty) {
-        Navigator.of(context).pop();
+        await _leavePlayer();
       } else {
         if (_index >= _queue.length) _index = _queue.length - 1;
         await _openCurrent(recreateAndroidPlayer: Platform.isAndroid);
@@ -1281,12 +1413,19 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     final resLabel = (_videoWidth > 0 && _videoHeight > 0)
         ? '${_videoHeight >= 2160 ? "4K" : "${math.min(_videoWidth, _videoHeight)}P"}${_hwdecLabel.isNotEmpty ? " $_hwdecLabel" : ""}'
         : _hwdecLabel;
+    final isLandscape =
+        MediaQuery.orientationOf(context) == Orientation.landscape;
 
-    return Focus(
-      focusNode: _focusNode,
-      autofocus: true,
-      onKeyEvent: _handleDesktopKey,
-      child: Scaffold(
+    return PopScope<void>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) unawaited(_leavePlayer());
+      },
+      child: Focus(
+        focusNode: _focusNode,
+        autofocus: true,
+        onKeyEvent: _handleDesktopKey,
+        child: Scaffold(
         key: _scaffoldKey,
         backgroundColor: Colors.black,
         endDrawer: _buildEpisodeDrawer(state),
@@ -1551,7 +1690,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                       color: Colors.white,
                                     ),
                                     onPressed: () =>
-                                        Navigator.of(context).pop(),
+                                        unawaited(_leavePlayer()),
                                   ),
                                   Expanded(
                                     child: Text(
@@ -1832,7 +1971,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                                     ? Icons
                                                           .fullscreen_exit_rounded
                                                     : Icons.fullscreen_rounded)
-                                              : (_isLandscape
+                                              : (isLandscape
                                                     ? Icons
                                                           .screen_lock_landscape_rounded
                                                     : Icons
@@ -1855,6 +1994,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
               ),
             );
           },
+        ),
         ),
       ),
     );

@@ -10,21 +10,23 @@ import 'screens/main_shell.dart';
 import 'state/app_state.dart';
 import 'theme/app_theme.dart';
 
-String? _parseMediaRootArg(List<String> args) {
+String? parseMediaRootArg(List<String> args) {
+  String? result;
   for (var i = 0; i < args.length; i++) {
     final a = args[i];
     if (a.startsWith('--media-root=')) {
       final v = a.substring('--media-root='.length).trim();
-      if (v.isNotEmpty) return v;
+      if (v.isNotEmpty) result = v;
     } else if (a == '--media-root' && i + 1 < args.length) {
       final v = args[i + 1].trim();
-      if (v.isNotEmpty) return v;
+      if (v.isNotEmpty) result = v;
     }
   }
-  return null;
+  return result;
 }
 
-int? _parseLanPortArg(List<String> args) {
+int? parseLanPortArg(List<String> args) {
+  int? result;
   for (var i = 0; i < args.length; i++) {
     final a = args[i];
     String? raw;
@@ -35,16 +37,16 @@ int? _parseLanPortArg(List<String> args) {
     }
     if (raw == null || raw.isEmpty) continue;
     final port = int.tryParse(raw);
-    if (port != null && port >= 1024 && port <= 65534) return port;
+    if (port != null && port >= 1024 && port <= 65534) result = port;
   }
-  return null;
+  return result;
 }
 
 void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
-  final initialMediaRoot = _parseMediaRootArg(args);
-  final initialLanPort = _parseLanPortArg(args);
+  final initialMediaRoot = parseMediaRootArg(args);
+  final initialLanPort = parseLanPortArg(args);
   runApp(
     ChangeNotifierProvider(
       create: (_) => AppState()

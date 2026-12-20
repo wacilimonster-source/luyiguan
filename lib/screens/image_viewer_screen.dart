@@ -35,7 +35,6 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
   late List<String> _paths;
   late PageController _pageCtrl;
   late int _index;
-  final FocusNode _focusNode = FocusNode();
   bool _chromeVisible = true;
   bool _showFilmstrip = false;
   int _slideshowSec = 0; // 0 = off, else 2/3/5
@@ -47,19 +46,19 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
     _paths = List<String>.from(widget.relPaths);
     _index = widget.initialIndex.clamp(0, _paths.isEmpty ? 0 : _paths.length - 1);
     _pageCtrl = PageController(initialPage: _index);
+    HardwareKeyboard.instance.addHandler(_handleHardwareKey);
     if (Platform.isAndroid) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _recordCurrentView();
-      if (mounted) _focusNode.requestFocus();
     });
   }
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_handleHardwareKey);
     _slideshowTimer?.cancel();
-    _focusNode.dispose();
     _pageCtrl.dispose();
     if (Platform.isAndroid) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -78,23 +77,25 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
     );
   }
 
-  KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+  bool _handleHardwareKey(KeyEvent event) {
+    if (!mounted || event is! KeyDownEvent) return false;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isCurrent) return false;
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.arrowLeft) {
       _stepPage(-1);
-      return KeyEventResult.handled;
+      return true;
     } else if (key == LogicalKeyboardKey.arrowRight) {
       _stepPage(1);
-      return KeyEventResult.handled;
+      return true;
     } else if (key == LogicalKeyboardKey.space) {
       _cycleSlideshow();
-      return KeyEventResult.handled;
+      return true;
     } else if (key == LogicalKeyboardKey.escape) {
       Navigator.of(context).pop();
-      return KeyEventResult.handled;
+      return true;
     }
-    return KeyEventResult.ignored;
+    return false;
   }
 
   void _recordCurrentView() {
@@ -123,12 +124,14 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
         );
       });
     }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        duration: const Duration(milliseconds: 1100),
-        content: Text(_slideshowSec == 0 ? '已关闭幻灯片' : '幻灯片自动翻页：每 $_slideshowSec 秒'),
-      ),
-    );
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          duration: const Duration(milliseconds: 1100),
+          content: Text(_slideshowSec == 0 ? '已关闭幻灯片' : '幻灯片自动翻页：每 $_slideshowSec 秒'),
+        ),
+      );
   }
 
   Future<void> _deleteCurrent() async {
@@ -167,11 +170,7 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
     final api = state.api;
     final curRel = _paths.isNotEmpty ? _paths[_index] : '';
 
-    return Focus(
-      focusNode: _focusNode,
-      autofocus: true,
-      onKeyEvent: _handleKey,
-      child: Scaffold(
+    return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
         fit: StackFit.expand,
@@ -354,7 +353,6 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
             ),
         ],
       ),
-    ),
     );
   }
 }

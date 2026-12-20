@@ -325,6 +325,22 @@ std::wstring GetRawArgsAfterExe() {
   return std::wstring(cmd);
 }
 
+bool HasMediaRootArg() {
+  int argc = 0;
+  wchar_t** argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+  if (!argv) return false;
+  bool found = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::wstring arg = argv[i];
+    if (arg == L"--media-root" || arg.rfind(L"--media-root=", 0) == 0) {
+      found = true;
+      break;
+    }
+  }
+  ::LocalFree(argv);
+  return found;
+}
+
 }  // namespace
 
 int APIENTRY wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ wchar_t*, _In_ int) {
@@ -484,13 +500,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ wchar_t*, _In_ in
     hSelf = INVALID_HANDLE_VALUE;
   }
 
-  std::wstring exeDir = ParentDir(selfPath);
-  std::wstring mediaRoot = DetectMediaRoot(exeDir);
-  ::SetEnvironmentVariableW(L"AV_MEDIA_ROOT", mediaRoot.c_str());
-
   std::wstring extraArgs = GetRawArgsAfterExe();
-  std::wstring cmdLine = QuoteArg(targetExe) + L" " +
-                         QuoteArg(L"--media-root=" + mediaRoot);
+  std::wstring cmdLine = QuoteArg(targetExe);
+  if (!HasMediaRootArg()) {
+    std::wstring exeDir = ParentDir(selfPath);
+    std::wstring mediaRoot = DetectMediaRoot(exeDir);
+    ::SetEnvironmentVariableW(L"AV_MEDIA_ROOT", mediaRoot.c_str());
+    cmdLine += L" " + QuoteArg(L"--media-root=" + mediaRoot);
+  }
   if (!extraArgs.empty()) {
     cmdLine += L" " + extraArgs;
   }

@@ -27,6 +27,7 @@ class AppState extends ChangeNotifier {
   static const _kSeekStep = 'avp.seek_step';
   static const _kLongPressSpeed = 'avp.long_press_speed';
   static const _kAutoPlayNext = 'avp.auto_play_next';
+  static const _kAutoLandscapePlayback = 'avp.auto_landscape_playback';
   static const _kActiveGroup = 'avp.active_group';
   static const _kSortMode = 'avp.sort_mode';
   static const _kEtagPrefix = 'avp.etag.';
@@ -83,6 +84,9 @@ class AppState extends ChangeNotifier {
   int seekStepSeconds = 10;
   double longPressSpeed = 2.0;
   bool autoPlayNext = true;
+  /// Phone only: automatically switch to landscape for landscape-shaped
+  /// videos. Off by default so playback keeps the device's current direction.
+  bool autoLandscapePlayback = false;
   String activeGroup = 'all';
   String sortMode = 'size';
   String activeBranchFilter = '';
@@ -101,6 +105,8 @@ class AppState extends ChangeNotifier {
     seekStepSeconds = _prefs?.getInt(_kSeekStep) ?? 10;
     longPressSpeed = _prefs?.getDouble(_kLongPressSpeed) ?? 2.0;
     autoPlayNext = _prefs?.getBool(_kAutoPlayNext) ?? true;
+    autoLandscapePlayback =
+        _prefs?.getBool(_kAutoLandscapePlayback) ?? false;
     activeGroup = _prefs?.getString(_kActiveGroup) ?? 'all';
     sortMode = _prefs?.getString(_kSortMode) ?? 'size';
     lanPort = _prefs?.getInt(_kLanPort) ?? EmbeddedLanServer.defaultHttpPort;
@@ -552,6 +558,13 @@ class AppState extends ChangeNotifier {
   void setAutoPlayNext(bool v) {
     autoPlayNext = v;
     _prefs?.setBool(_kAutoPlayNext, v);
+    notifyListeners();
+  }
+
+  void setAutoLandscapePlayback(bool v) {
+    if (autoLandscapePlayback == v) return;
+    autoLandscapePlayback = v;
+    _prefs?.setBool(_kAutoLandscapePlayback, v);
     notifyListeners();
   }
 
