@@ -22,10 +22,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Flutter (stable)
+      - name: Set up Flutter 3.47.9
         uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          # Pin the release toolchain to the version used for local release
+          # verification. Newer stable SDKs introduce new lint infos that make
+          # `flutter analyze` fail on an unchanged codebase.
+          flutter-version: '3.47.9'
           cache: true
 
       - name: Install dependencies
@@ -69,10 +72,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Flutter (stable)
+      - name: Set up Flutter 3.47.9
         uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          flutter-version: '3.47.9'
           cache: true
 
       - name: Install dependencies
