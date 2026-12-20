@@ -94,9 +94,7 @@ class FavoritesTab extends StatelessWidget {
                 final videos = queue.where((f) => f.isVideo).toList();
                 if (videos.isEmpty) return;
                 Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => VideoPlayerScreen(queue: videos, initialIndex: 0),
-                  ),
+                  VideoPlayerScreen.route(queue: videos, initialIndex: 0),
                 );
               },
               icon: const Icon(Icons.play_arrow_rounded),
@@ -134,9 +132,7 @@ class FavoritesTab extends StatelessWidget {
                     onPressed: () => state.toggleFavorite('watch_later', f.viewKey),
                   ),
                   onTap: () => Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (_) => VideoPlayerScreen(queue: queue, initialIndex: i),
-                    ),
+                    VideoPlayerScreen.route(queue: queue, initialIndex: i),
                   ),
                 ),
               );
@@ -189,11 +185,9 @@ class FavoritesTab extends StatelessWidget {
             onTap: () {
               if (f.isVideo) {
                 Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => VideoPlayerScreen(
-                      queue: items.where((x) => x.isVideo).toList(),
-                      initialIndex: items.where((x) => x.isVideo).toList().indexWhere((x) => x.viewKey == f.viewKey).clamp(0, items.length),
-                    ),
+                  VideoPlayerScreen.route(
+                    queue: items.where((x) => x.isVideo).toList(),
+                    initialIndex: items.where((x) => x.isVideo).toList().indexWhere((x) => x.viewKey == f.viewKey).clamp(0, items.length),
                   ),
                 );
               } else if (f.isImage) {

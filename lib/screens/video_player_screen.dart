@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -105,11 +104,11 @@ class VideoPlayerScreen extends StatefulWidget {
     return PageRouteBuilder<void>(
       transitionDuration: const Duration(milliseconds: 220),
       reverseTransitionDuration: const Duration(milliseconds: 180),
-      pageBuilder: (_, __, ___) => VideoPlayerScreen(
+      pageBuilder: (_, _, _) => VideoPlayerScreen(
         queue: queue,
         initialIndex: initialIndex,
       ),
-      transitionsBuilder: (_, animation, __, child) {
+      transitionsBuilder: (_, animation, _, child) {
         final curved = CurvedAnimation(
           parent: animation,
           curve: Curves.easeOutCubic,

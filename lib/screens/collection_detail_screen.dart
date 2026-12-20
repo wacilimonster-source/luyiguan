@@ -197,11 +197,9 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
       final videos = contextFiles.where((f) => f.isVideo).toList();
       final idx = videos.indexWhere((f) => f.viewKey == entry.viewKey);
       Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => VideoPlayerScreen(
-            queue: videos.isNotEmpty ? videos : [entry],
-            initialIndex: idx >= 0 ? idx : 0,
-          ),
+        VideoPlayerScreen.route(
+          queue: videos.isNotEmpty ? videos : [entry],
+          initialIndex: idx >= 0 ? idx : 0,
         ),
       );
     } else if (entry.isImage) {

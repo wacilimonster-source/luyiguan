@@ -208,11 +208,9 @@ class _SearchScreenState extends State<SearchScreen> {
                                       final siblings = node?.files.where((x) => x.isVideo).toList() ?? [f];
                                       final idx = siblings.indexWhere((x) => x.viewKey == f.viewKey);
                                       Navigator.of(context).push(
-                                        MaterialPageRoute(
-                                          builder: (_) => VideoPlayerScreen(
-                                            queue: siblings,
-                                            initialIndex: idx >= 0 ? idx : 0,
-                                          ),
+                                        VideoPlayerScreen.route(
+                                          queue: siblings,
+                                          initialIndex: idx >= 0 ? idx : 0,
                                         ),
                                       );
                                     },

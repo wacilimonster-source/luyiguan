@@ -376,11 +376,9 @@ class _AllVideosTabState extends State<AllVideosTab> {
                               });
                             } else {
                               Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => VideoPlayerScreen(
-                                    queue: items.length > 200 ? items.sublist(0, 200) : items,
-                                    initialIndex: i < 200 ? i : 0,
-                                  ),
+                                VideoPlayerScreen.route(
+                                  queue: items.length > 200 ? items.sublist(0, 200) : items,
+                                  initialIndex: i < 200 ? i : 0,
                                 ),
                               );
                             }
@@ -511,11 +509,8 @@ class _AllVideosTabState extends State<AllVideosTab> {
     );
     if (chosen == null || !context.mounted) return;
     if (chosen == 'play') {
-      final idx = contextList.indexWhere((x) => x.viewKey == f.viewKey);
       Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => VideoPlayerScreen(queue: [f], initialIndex: idx >= 0 ? 0 : 0),
-        ),
+        VideoPlayerScreen.route(queue: [f], initialIndex: 0),
       );
     } else if (chosen == 'dir') {
       final cb = widget.onOpenCollection;

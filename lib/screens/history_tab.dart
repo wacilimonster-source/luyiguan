@@ -123,8 +123,9 @@ class _HistoryTabState extends State<HistoryTab> {
                       clipBehavior: Clip.antiAlias,
                       child: InkWell(
                         onTap: () => Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (_) => VideoPlayerScreen(queue: [entry], initialIndex: 0),
+                          VideoPlayerScreen.route(
+                            queue: [entry],
+                            initialIndex: 0,
                           ),
                         ),
                         child: Column(
@@ -277,8 +278,9 @@ class _HistoryTabState extends State<HistoryTab> {
                       clipBehavior: Clip.antiAlias,
                       child: InkWell(
                         onTap: () => Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (_) => VideoPlayerScreen(queue: _roamItems, initialIndex: i),
+                          VideoPlayerScreen.route(
+                            queue: _roamItems,
+                            initialIndex: i,
                           ),
                         ),
                         child: Column(
@@ -413,8 +415,9 @@ class _HistoryTabState extends State<HistoryTab> {
                     onTap: () {
                       if (entry.isVideo) {
                         Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (_) => VideoPlayerScreen(queue: [entry], initialIndex: 0),
+                          VideoPlayerScreen.route(
+                            queue: [entry],
+                            initialIndex: 0,
                           ),
                         );
                       } else if (entry.isImage) {

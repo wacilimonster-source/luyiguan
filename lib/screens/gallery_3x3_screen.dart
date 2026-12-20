@@ -98,9 +98,7 @@ class _Gallery3x3ScreenState extends State<Gallery3x3Screen> {
       return;
     }
     Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => VideoPlayerScreen(queue: queue, initialIndex: idx),
-      ),
+      VideoPlayerScreen.route(queue: queue, initialIndex: idx),
     );
   }
 

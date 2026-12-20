@@ -740,6 +740,57 @@ void main() {
         }, _RealHttpOverrides());
       },
     );
+
+    test('video auto-landscape is opt-in and defaults to off', () {
+      final state = AppState();
+      expect(state.autoLandscapePlayback, isFalse);
+
+      var notifications = 0;
+      state.addListener(() => notifications++);
+      state.setAutoLandscapePlayback(false);
+      expect(notifications, 0);
+
+      state.setAutoLandscapePlayback(true);
+      expect(state.autoLandscapePlayback, isTrue);
+      expect(notifications, 1);
+
+      // A landscape video must not take over the screen with the default
+      // preference. Only an explicit opt-in enables automatic orientation.
+      expect(
+        shouldAutoOrientForPlayback(
+          autoLandscapePlayback: false,
+          videoWidth: 1920,
+          videoHeight: 1080,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldAutoOrientForPlayback(
+          autoLandscapePlayback: true,
+          videoWidth: 1920,
+          videoHeight: 1080,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldAutoOrientForPlayback(
+          autoLandscapePlayback: true,
+          videoWidth: 0,
+          videoHeight: 0,
+        ),
+        isFalse,
+      );
+    });
+
+    test('video player routes use a lightweight fade for smooth exit', () {
+      final route = VideoPlayerScreen.route(queue: const [], initialIndex: 0);
+      expect(route, isA<PageRouteBuilder<void>>());
+      expect(route.transitionDuration, const Duration(milliseconds: 220));
+      expect(
+        route.reverseTransitionDuration,
+        const Duration(milliseconds: 180),
+      );
+    });
   });
 }
 
