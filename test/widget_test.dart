@@ -791,6 +791,50 @@ void main() {
         const Duration(milliseconds: 180),
       );
     });
+
+    test('desktop media root prefers CLI override, then saved UI root, then launcher default', () {
+      const overrideRoot = r'F:\ExplicitLibrary';
+      const savedRoot = r'F:\';
+      const launcherDefault = r'F:\AV';
+      final existing = <String>{overrideRoot, savedRoot, launcherDefault};
+      String? pick({String? overrideRoot, String? savedRoot, String? envRoot}) {
+        return pickExistingMediaRoot(
+          overrideRoot: overrideRoot,
+          savedRoot: savedRoot,
+          envRoot: envRoot,
+          exists: existing.contains,
+        );
+      }
+
+      // An explicit command-line library always wins, including for tests.
+      expect(
+        pick(
+          overrideRoot: overrideRoot,
+          savedRoot: savedRoot,
+          envRoot: launcherDefault,
+        ),
+        overrideRoot,
+      );
+
+      // A root selected in the UI survives the launcher's fallback default.
+      expect(
+        pick(savedRoot: savedRoot, envRoot: launcherDefault),
+        savedRoot,
+      );
+
+      // First launch has no saved preference: use the packaged default.
+      expect(pick(envRoot: launcherDefault), launcherDefault);
+
+      // A moved/deleted saved folder must not strand the app.
+      expect(
+        pick(savedRoot: r'F:\MovedLibrary', envRoot: launcherDefault),
+        launcherDefault,
+      );
+      expect(
+        pick(savedRoot: r'F:\MovedLibrary', envRoot: r'F:\Missing'),
+        isNull,
+      );
+    });
   });
 }
 

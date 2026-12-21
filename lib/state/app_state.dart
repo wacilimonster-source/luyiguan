@@ -16,6 +16,27 @@ import '../services/private_cache_manager.dart';
 import '../utils/formatters.dart';
 import '../utils/media_sort.dart';
 
+/// Resolves the desktop media root in priority order:
+/// explicit CLI override, saved UI preference, then launcher default.
+///
+/// Missing or blank paths are skipped so deleting/moving a previously selected
+/// library cannot strand the app on a nonexistent directory.
+String? pickExistingMediaRoot({
+  String? overrideRoot,
+  String? savedRoot,
+  String? envRoot,
+  required bool Function(String path) exists,
+}) {
+  for (final candidate in [overrideRoot, savedRoot, envRoot]) {
+    if (candidate != null &&
+        candidate.trim().isNotEmpty &&
+        exists(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 class AppState extends ChangeNotifier {
   static const _kProfiles = 'avp.profiles';
   static const _kActiveProfileId = 'avp.active_profile_id';
@@ -163,21 +184,13 @@ class AppState extends ChangeNotifier {
   }
 
   String _detectDefaultMediaRoot({String? overrideRoot}) {
-    if (overrideRoot != null &&
-        overrideRoot.isNotEmpty &&
-        Directory(overrideRoot).existsSync()) {
-      return overrideRoot;
-    }
-    final envRoot = Platform.environment['AV_MEDIA_ROOT'];
-    if (envRoot != null &&
-        envRoot.isNotEmpty &&
-        Directory(envRoot).existsSync()) {
-      return envRoot;
-    }
-    final saved = _prefs?.getString(_kMediaRoot);
-    if (saved != null && saved.isNotEmpty && Directory(saved).existsSync()) {
-      return saved;
-    }
+    final selected = pickExistingMediaRoot(
+      overrideRoot: overrideRoot,
+      savedRoot: _prefs?.getString(_kMediaRoot),
+      envRoot: Platform.environment['AV_MEDIA_ROOT'],
+      exists: (path) => Directory(path).existsSync(),
+    );
+    if (selected != null) return selected;
     // Auto-detect exe parent/grandparent if placed inside <root>\_工具\ or <root>\_工具\AV_Pocket_PC\
     try {
       final exeDir = File(Platform.resolvedExecutable).parent;

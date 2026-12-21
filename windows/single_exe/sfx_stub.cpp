@@ -505,8 +505,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ wchar_t*, _In_ in
   if (!HasMediaRootArg()) {
     std::wstring exeDir = ParentDir(selfPath);
     std::wstring mediaRoot = DetectMediaRoot(exeDir);
+    // Supply the packaged default only as a low-priority fallback. Injecting
+    // it as a command-line argument would override a media root explicitly
+    // chosen and saved in the app's settings.
     ::SetEnvironmentVariableW(L"AV_MEDIA_ROOT", mediaRoot.c_str());
-    cmdLine += L" " + QuoteArg(L"--media-root=" + mediaRoot);
   }
   if (!extraArgs.empty()) {
     cmdLine += L" " + extraArgs;
