@@ -68,7 +68,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       } else {
         setState(() {
           _downloading = false;
-          _error = '拉起系统安装器失败，请尝试「浏览器打开」下载安装。';
+          _error = '启动自动安装失败，请重试或使用「浏览器打开」作为备用。';
         });
       }
     } catch (e) {
@@ -166,7 +166,9 @@ class _UpdateDialogState extends State<_UpdateDialog> {
             LinearProgressIndicator(value: progress, minHeight: 5),
             const SizedBox(height: 6),
             Text(
-              _total > 0
+              _total > 0 && _received >= _total
+                  ? '下载完成，正在校验并安装，程序会自动重启…'
+                  : _total > 0
                   ? '正在下载：${fmtSize(_received)} / ${fmtSize(_total)}'
                   : '正在下载：${fmtSize(_received)}',
               style: const TextStyle(color: AppColors.muted, fontSize: 12),

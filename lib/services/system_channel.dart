@@ -78,6 +78,20 @@ class SystemChannel {
     }
   }
 
+  /// Launches the detached Windows package-replacement helper for self-update.
+  static Future<bool> launchWindowsUpdateHelper(String scriptPath) async {
+    if (!Platform.isWindows) return false;
+    try {
+      final res = await _ch.invokeMethod<bool>(
+        'launchWindowsUpdateHelper',
+        {'scriptPath': scriptPath},
+      );
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<bool> openUrl(String url) async {
     try {
       final res = await _ch.invokeMethod<bool>('openUrl', {'url': url});

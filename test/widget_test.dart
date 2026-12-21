@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:av_pocket/main.dart' show parseLanPortArg, parseMediaRootArg;
@@ -16,6 +17,7 @@ import 'package:av_pocket/theme/app_theme.dart';
 import 'package:av_pocket/utils/formatters.dart';
 import 'package:av_pocket/utils/media_sort.dart';
 import 'package:av_pocket/widgets/qr_code_widget.dart';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -249,6 +251,7 @@ void main() {
               'name': 'AV_Pocket-v1.2.3.apk',
               'browser_download_url': 'https://github.com/wacilimonster-source/luyiguan/releases/download/v1.2.3/AV_Pocket-v1.2.3.apk',
               'size': 12345678,
+              'digest': 'sha256:${'a' * 64}',
             },
           ],
         },
@@ -262,6 +265,7 @@ void main() {
       expect(info.assetSize, 12345678);
       expect(info.downloadUrl, contains('AV_Pocket-v1.2.3.apk'));
       expect(info.releaseNotes, 'New player improvements');
+      expect(info.downloadSha256, 'a' * 64);
     });
 
     test('parseGithubRelease with preferWindowsAsset picks .exe over .apk', () {
@@ -276,12 +280,14 @@ void main() {
               'browser_download_url':
                   'https://example.com/AV_Pocket-v1.2.4.apk',
               'size': 111,
+              'digest': 'sha256:${'b' * 64}',
             },
             {
               'name': 'AV_Pocket-windows-v1.2.4.exe',
               'browser_download_url':
                   'https://example.com/AV_Pocket-windows-v1.2.4.exe',
               'size': 222,
+              'digest': 'sha256:${'c' * 64}',
             },
           ],
         },
@@ -292,6 +298,188 @@ void main() {
       expect(info, isNotNull);
       expect(info!.downloadUrl, contains('AV_Pocket-windows-v1.2.4.exe'));
       expect(info.assetSize, 222);
+      expect(info.downloadSha256, 'c' * 64);
+    });
+
+    test('Windows update helper escapes paths and includes atomic replacement', () {
+      final hash = 'd' * 64;
+      final script = buildWindowsUpdateHelperScript(
+        oldPid: 43210,
+        packagePath: r"C:\Temp\O'Brien\AV_Pocket.exe",
+        targetPath: r'F:\AV\_工具\AV_Pocket.exe',
+        expectedSha256: hash,
+        logPath: r'C:\Temp\update.log',
+      );
+      expect(script, contains(r"C:\Temp\O''Brien\AV_Pocket.exe"));
+      expect(script, contains(r'F:\AV\_工具\AV_Pocket.exe'));
+      expect(script, contains('\$oldPid = 43210'));
+      expect(script, contains(hash));
+      expect(script, contains('[System.IO.File]::Replace(\$stage, \$target'));
+      expect(script, contains('Start-Process -FilePath \$target'));
+    });
+
+    test('downloaded Windows EXE is verified and handed to the in-app installer', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final tempDir = await Directory.systemTemp.createTemp('avp_win_upd_');
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final payload = List<int>.generate(256 * 1024, (i) => i & 0xff);
+        final digest = crypto.sha256.convert(payload).toString();
+        server.listen((req) async {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.contentLength = payload.length;
+          req.response.add(payload);
+          await req.response.close();
+        });
+        try {
+          String? installedPath;
+          var lastReceived = 0;
+          var lastTotal = 0;
+          final ok = await UpdateService.downloadAndInstall(
+            UpdateInfo(
+              currentVersion: '1.1.4',
+              currentBuild: 6,
+              latestVersion: '1.1.5',
+              latestBuild: 7,
+              hasUpdate: true,
+              source: 'github',
+              releaseNotes: '',
+              downloadUrl:
+                  'http://127.0.0.1:${server.port}/AV_Pocket-windows-v1.1.5.exe',
+              htmlUrl: 'https://example.com',
+              assetSize: payload.length,
+              publishedAt: '',
+              downloadSha256: digest,
+            ),
+            downloadDirOverride: tempDir,
+            onProgress: (received, total) {
+              lastReceived = received;
+              lastTotal = total;
+            },
+            installOverride: (path) async {
+              installedPath = path;
+              return true;
+            },
+          );
+          expect(ok, isTrue);
+          expect(installedPath, isNotNull);
+          final installed = File(installedPath!);
+          expect(installed.path.toLowerCase(), endsWith('av_pocket_1.1.5.exe'));
+          expect(installed.path.toLowerCase(), isNot(contains('\\downloads\\')));
+          expect(await installed.readAsBytes(), payload);
+          expect(crypto.sha256.convert(await installed.readAsBytes()).toString(), digest);
+          expect(lastReceived, payload.length);
+          expect(lastTotal, payload.length);
+        } finally {
+          await server.close(force: true);
+          if (await tempDir.exists()) await tempDir.delete(recursive: true);
+        }
+      }, _RealHttpOverrides());
+    });
+
+    test('tampered Windows update is rejected, deleted, and never installed', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final tempDir = await Directory.systemTemp.createTemp('avp_bad_upd_');
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final payload = List<int>.filled(64 * 1024, 0x5a);
+        server.listen((req) async {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.contentLength = payload.length;
+          req.response.add(payload);
+          await req.response.close();
+        });
+        try {
+          var installCalls = 0;
+          await expectLater(
+            UpdateService.downloadAndInstall(
+              UpdateInfo(
+                currentVersion: '1.1.4',
+                currentBuild: 6,
+                latestVersion: '1.1.5',
+                latestBuild: 7,
+                hasUpdate: true,
+                source: 'github',
+                releaseNotes: '',
+                downloadUrl:
+                    'http://127.0.0.1:${server.port}/AV_Pocket-windows-v1.1.5.exe',
+                htmlUrl: 'https://example.com',
+                assetSize: payload.length,
+                publishedAt: '',
+                downloadSha256: '0' * 64,
+              ),
+              downloadDirOverride: tempDir,
+              onProgress: (_, _) {},
+              installOverride: (_) async {
+                installCalls++;
+                return true;
+              },
+            ),
+            throwsA(isA<FormatException>()),
+          );
+          expect(installCalls, 0);
+          final remainingExe = tempDir
+              .listSync()
+              .whereType<File>()
+              .where((f) => f.path.toLowerCase().endsWith('.exe'));
+          expect(remainingExe, isEmpty);
+        } finally {
+          await server.close(force: true);
+          if (await tempDir.exists()) await tempDir.delete(recursive: true);
+        }
+      }, _RealHttpOverrides());
+    });
+
+    test('Windows helper atomically replaces the target, keeps backup, and verifies hash', () async {
+      if (!Platform.isWindows) return;
+      final tempDir = await Directory.systemTemp.createTemp('avp_helper_');
+      try {
+        final packageDir = Directory('${tempDir.path}\\下载_更新')..createSync();
+        final targetDir = Directory('${tempDir.path}\\_工具')..createSync();
+        final package = File('${packageDir.path}\\AV_Pocket-new.exe');
+        final target = File('${targetDir.path}\\AV_Pocket.exe');
+        final oldBytes = [1, 2, 3, 4];
+        final newBytes = [9, 8, 7, 6, 5];
+        package.writeAsBytesSync(newBytes, flush: true);
+        target.writeAsBytesSync(oldBytes, flush: true);
+        final script = buildWindowsUpdateHelperScript(
+          oldPid: 2147483647,
+          packagePath: package.path,
+          targetPath: target.path,
+          expectedSha256: crypto.sha256.convert(newBytes).toString(),
+          logPath: '${tempDir.path}\\helper.log',
+        );
+        final scriptFile = File('${tempDir.path}\\helper.ps1');
+        scriptFile.writeAsBytesSync(
+          [0xef, 0xbb, 0xbf, ...utf8.encode(script)],
+          flush: true,
+        );
+        final result = await Process.run(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-File',
+            scriptFile.path,
+          ],
+          environment: {
+            ...Platform.environment,
+            'AVP_UPDATE_HELPER_NO_RELAUNCH': '1',
+          },
+        );
+        expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
+        expect(target.readAsBytesSync(), newBytes);
+        expect(
+          File('${target.path}.avp_backup').readAsBytesSync(),
+          oldBytes,
+        );
+        expect(File('${target.path}.avp_new').existsSync(), isFalse);
+        final log = File('${tempDir.path}\\helper.log').readAsStringSync();
+        expect(log, contains('staged package verified'));
+        expect(log, contains('installed new package'));
+      } finally {
+        if (await tempDir.exists()) await tempDir.delete(recursive: true);
+      }
     });
   });
 

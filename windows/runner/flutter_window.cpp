@@ -4,8 +4,16 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
+
+#ifndef FLUTTER_VERSION
+#define FLUTTER_VERSION "0.0.0"
+#endif
+#ifndef FLUTTER_VERSION_BUILD
+#define FLUTTER_VERSION_BUILD 0
+#endif
 
 namespace {
 
@@ -81,11 +89,14 @@ void FlutterWindow::SetupSystemChannel() {
         const auto& method = call.method_name();
 
         if (method == "getAppVersion") {
+          std::string versionName = FLUTTER_VERSION;
+          const auto plus = versionName.find('+');
+          if (plus != std::string::npos) versionName.resize(plus);
           flutter::EncodableMap map;
           map[flutter::EncodableValue("versionName")] =
-              flutter::EncodableValue("1.1.2");
+              flutter::EncodableValue(versionName);
           map[flutter::EncodableValue("versionCode")] =
-              flutter::EncodableValue(4);
+              flutter::EncodableValue(FLUTTER_VERSION_BUILD);
           result->Success(flutter::EncodableValue(map));
         } else if (method == "setFullscreen") {
           bool fs = GetBoolArg(args, "value", false);
@@ -127,6 +138,30 @@ void FlutterWindow::SetupSystemChannel() {
                                    nullptr, SW_SHOWNORMAL);
           result->Success(flutter::EncodableValue(
               reinterpret_cast<intptr_t>(r) > 32));
+        } else if (method == "launchWindowsUpdateHelper") {
+          std::wstring script =
+              Utf8ToWide(GetStringArg(args, "scriptPath"));
+          if (script.empty()) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          std::wstring command =
+              L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy "
+              L"Bypass -WindowStyle Hidden -File \"" +
+              script + L"\"";
+          std::vector<wchar_t> commandBuf(command.begin(), command.end());
+          commandBuf.push_back(L'\0');
+          STARTUPINFOW si{};
+          si.cb = sizeof(si);
+          PROCESS_INFORMATION pi{};
+          BOOL started = ::CreateProcessW(
+              nullptr, commandBuf.data(), nullptr, nullptr, FALSE,
+              CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+          if (started) {
+            ::CloseHandle(pi.hThread);
+            ::CloseHandle(pi.hProcess);
+          }
+          result->Success(flutter::EncodableValue(started != FALSE));
         } else if (method == "acquireMulticastLock" ||
                    method == "releaseMulticastLock" ||
                    method == "resetBrightness") {

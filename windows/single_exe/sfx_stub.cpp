@@ -502,6 +502,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ wchar_t*, _In_ in
 
   std::wstring extraArgs = GetRawArgsAfterExe();
   std::wstring cmdLine = QuoteArg(targetExe);
+  // The extracted runtime needs the path of the managed outer package so its
+  // in-app updater can atomically replace that EXE and relaunch it.
+  ::SetEnvironmentVariableW(L"AVP_PACKAGE_EXE", selfPath.c_str());
   if (!HasMediaRootArg()) {
     std::wstring exeDir = ParentDir(selfPath);
     std::wstring mediaRoot = DetectMediaRoot(exeDir);

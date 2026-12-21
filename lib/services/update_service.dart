@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -21,6 +22,8 @@ class UpdateInfo {
   final String htmlUrl;
   final int assetSize;
   final String publishedAt;
+  /// Expected lowercase SHA-256 of the selected installer, when published.
+  final String downloadSha256;
 
   const UpdateInfo({
     required this.currentVersion,
@@ -35,9 +38,72 @@ class UpdateInfo {
     required this.htmlUrl,
     required this.assetSize,
     required this.publishedAt,
+    this.downloadSha256 = '',
   });
 
   String get sourceLabel => source == 'lan' ? '局域网 PC' : 'GitHub Release';
+}
+
+/// Builds the detached helper used to replace the packaged Windows EXE after
+/// the running app has exited. The new package is staged beside the target,
+/// hash-verified, atomically swapped with a backup, and then relaunched.
+String buildWindowsUpdateHelperScript({
+  required int oldPid,
+  required String packagePath,
+  required String targetPath,
+  required String expectedSha256,
+  required String logPath,
+}) {
+  String quote(String value) => "'${value.replaceAll("'", "''")}'";
+  final lines = <String>[
+    r"$ErrorActionPreference = 'Stop'",
+    '\$oldPid = $oldPid',
+    '\$package = ${quote(packagePath)}',
+    '\$target = ${quote(targetPath)}',
+    '\$expected = ${quote(expectedSha256.toLowerCase())}',
+    '\$log = ${quote(logPath)}',
+    r"$backup = $target + '.avp_backup'",
+    r"$stage = $target + '.avp_new'",
+    'function Write-UpdateLog([string]\$message) {',
+    r"  try { Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' ' + $message) -Encoding UTF8 } catch {}",
+    '}',
+    'try {',
+    r'  Write-UpdateLog "helper started; waiting for pid $oldPid"',
+    '  try { Wait-Process -Id \$oldPid -Timeout 30 -ErrorAction SilentlyContinue } catch {}',
+    r'  if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) { throw "old process did not exit" }',
+    r'  if (-not (Test-Path -LiteralPath $package -PathType Leaf)) { throw "downloaded package missing" }',
+    r'  if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw "installed package missing" }',
+    r'  Copy-Item -LiteralPath $package -Destination $stage -Force',
+    r'  $actual = (Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash.ToLowerInvariant()',
+    r'  if ($actual -ne $expected) { throw "staged package hash mismatch" }',
+    r'  Write-UpdateLog "staged package verified"',
+    r'  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }',
+    r'  $replaced = $false',
+    r'  for ($i = 0; $i -lt 40 -and -not $replaced; $i++) {',
+    r'    try { [System.IO.File]::Replace($stage, $target, $backup, $true); $replaced = $true }',
+    r'    catch { if ($i -eq 39) { throw }; Start-Sleep -Milliseconds 250 }',
+    r'  }',
+    r'  Write-UpdateLog "installed new package"',
+    r"  if ($env:AVP_UPDATE_HELPER_NO_RELAUNCH -ne '1') {",
+    r'    $started = $false',
+    r'    for ($i = 0; $i -lt 40 -and -not $started; $i++) {',
+    r'      try { Start-Process -FilePath $target; $started = $true } catch { Start-Sleep -Milliseconds 250 }',
+    r'    }',
+    r'    if (-not $started) { throw "failed to relaunch updated app" }',
+    r'    Write-UpdateLog "relaunched updated app"',
+    r'  } else { Write-UpdateLog "relaunch skipped by test flag" }',
+    '  exit 0',
+    '} catch {',
+    r'  $reason = $_.Exception.Message',
+    r'  Write-UpdateLog "update failed: $reason"',
+    r'  try { if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force } } catch {}',
+    r"  if ($env:AVP_UPDATE_HELPER_NO_RELAUNCH -ne '1') {",
+    r'    try { Start-Process -FilePath $target } catch {}',
+    r'  }',
+    '  exit 1',
+    '}',
+  ];
+  return '${lines.join('\n')}\n';
 }
 
 class UpdateCancelToken {
@@ -117,6 +183,7 @@ class UpdateService {
         : tag;
     var assetUrl = '';
     var assetSize = 0;
+    var assetSha256 = '';
     final assets = j['assets'];
     if (assets is List) {
       final preferredExts = preferWindowsAsset
@@ -129,6 +196,10 @@ class UpdateService {
             if (name.endsWith(ext)) {
               assetUrl = (a['browser_download_url'] ?? '').toString();
               assetSize = (a['size'] as num?)?.toInt() ?? 0;
+              final digest = (a['digest'] ?? '').toString().trim();
+              if (digest.toLowerCase().startsWith('sha256:')) {
+                assetSha256 = digest.substring('sha256:'.length).toLowerCase();
+              }
               break;
             }
           }
@@ -150,6 +221,7 @@ class UpdateService {
       htmlUrl: htmlUrl,
       assetSize: assetSize,
       publishedAt: (j['published_at'] ?? '').toString(),
+      downloadSha256: assetSha256,
     );
   }
 
@@ -267,15 +339,10 @@ class UpdateService {
     required void Function(int received, int total) onProgress,
     UpdateCancelToken? cancelToken,
     Directory? downloadDirOverride,
+    Future<bool> Function(String packagePath)? installOverride,
   }) async {
     if (cancelToken?.isCancelled == true) return false;
-    if (downloadDirOverride == null) {
-      if (Platform.isWindows || info.downloadUrl.isEmpty) {
-        return SystemChannel.openUrl(
-          info.downloadUrl.isNotEmpty ? info.downloadUrl : info.htmlUrl,
-        );
-      }
-    } else if (info.downloadUrl.isEmpty) {
+    if (info.downloadUrl.isEmpty) {
       return false;
     }
 
@@ -295,7 +362,12 @@ class UpdateService {
     }
 
     final safeVer = info.latestVersion.replaceAll(RegExp(r'[^0-9A-Za-z._-]'), '_');
-    final destFile = File('${updDir.path}${Platform.pathSeparator}av_pocket_$safeVer.apk');
+    final urlPath = Uri.tryParse(info.downloadUrl)?.path.toLowerCase() ?? '';
+    final isWindowsExe = urlPath.endsWith('.exe');
+    final destFile = File(
+      '${updDir.path}${Platform.pathSeparator}av_pocket_$safeVer'
+      '${isWindowsExe ? '.exe' : '.apk'}',
+    );
 
     final client = http.Client();
     IOSink? sink;
@@ -343,6 +415,20 @@ class UpdateService {
         } catch (_) {}
         return false;
       }
+      if (info.downloadSha256.isNotEmpty) {
+        final actual =
+            (await crypto.sha256.bind(destFile.openRead()).first).toString();
+        if (actual.toLowerCase() != info.downloadSha256.toLowerCase()) {
+          try {
+            if (await destFile.exists()) await destFile.delete();
+          } catch (_) {}
+          throw const FormatException('安装包 SHA-256 校验失败，已删除下载文件');
+        }
+      }
+      if (installOverride != null) return await installOverride(destFile.path);
+      if (isWindowsExe) {
+        return await _installWindowsPackage(destFile.path, info.downloadSha256);
+      }
       return await SystemChannel.installApk(destFile.path);
     } catch (_) {
       if (cancelToken?.isCancelled == true) {
@@ -363,5 +449,46 @@ class UpdateService {
       } catch (_) {}
       client.close();
     }
+  }
+
+  /// Starts the detached Windows helper. The helper waits for this process to
+  /// exit, swaps the managed single-file package, and launches the new app.
+  static Future<bool> _installWindowsPackage(
+    String packagePath,
+    String expectedSha256,
+  ) async {
+    if (!Platform.isWindows) return false;
+    final expected = expectedSha256.trim().toLowerCase();
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(expected)) return false;
+    final target = (Platform.environment['AVP_PACKAGE_EXE'] ?? '').trim();
+    if (target.isEmpty || !File(target).existsSync()) return false;
+    final package = File(packagePath);
+    if (!await package.exists()) return false;
+
+    final updDir = package.parent;
+    final script = buildWindowsUpdateHelperScript(
+      oldPid: pid,
+      packagePath: package.path,
+      targetPath: target,
+      expectedSha256: expected,
+      logPath: '${updDir.path}${Platform.pathSeparator}av_pocket_install.log',
+    );
+    final scriptFile = File(
+      '${updDir.path}${Platform.pathSeparator}av_pocket_install_helper.ps1',
+    );
+    // Windows PowerShell 5 reads BOM-less scripts using the legacy ANSI code
+    // page, which would corrupt Chinese paths such as "\_工具\".
+    await scriptFile.writeAsBytes(
+      [0xef, 0xbb, 0xbf, ...utf8.encode(script)],
+      flush: true,
+    );
+    final launched = await SystemChannel.launchWindowsUpdateHelper(
+      scriptFile.path,
+    );
+    if (!launched) return false;
+    // Let the helper observe this PID before exiting; it performs the atomic
+    // replacement and starts the updated single-file package automatically.
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    exit(0);
   }
 }
