@@ -39,26 +39,41 @@ jobs:
           flutter analyze
           flutter test
 
-      - name: Decode optional release keystore
+      - name: Configure release keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$KEYSTORE_BASE64" | base64 --decode > android/app/release.jks
             echo "AVP_KEYSTORE_PATH=$GITHUB_WORKSPACE/android/app/release.jks" >> "$GITHUB_ENV"
             echo "AVP_STORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
             echo "AVP_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
             echo "AVP_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
             echo "Using persistent release keystore."
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "::error::Release tag builds require KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD secrets."
+            exit 1
           else
-            echo "No KEYSTORE_BASE64 secret configured; falling back to debug signing."
+            echo "No release keystore secrets configured; falling back to debug signing for non-tag build."
           fi
 
       - name: Build Android Release APK
         run: flutter build apk --release
+
+      - name: Verify APK signing certificate
+        run: |
+          APKSIGNER="$(ls -1d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            CERT_INFO="$("$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk)"
+            echo "$CERT_INFO"
+            if [[ "$GITHUB_REF" == refs/tags/v* ]] && echo "$CERT_INFO" | grep -q "CN=Android Debug"; then
+              echo "::error::Refusing to publish a debug-signed APK on a release tag."
+              exit 1
+            fi
+          fi
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
