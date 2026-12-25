@@ -22,8 +22,110 @@ class LocalThumbService {
   int _activeImgJobs = 0;
   final List<Completer<void>> _videoWaiters = [];
   final List<Completer<void>> _imgWaiters = [];
+  final Map<String, Future<File?>> _inFlight = {};
+  bool? _ffmpegAvailable;
 
   LocalThumbService._(this.cacheRoot, this._imgCacheDir);
+
+  bool? get ffmpegAvailable => _ffmpegAvailable;
+
+  Future<bool> checkFfmpegAvailable() async {
+    if (_ffmpegAvailable != null) return _ffmpegAvailable!;
+    try {
+      final res = await Process.run(
+        'ffmpeg',
+        ['-version'],
+        runInShell: false,
+      ).timeout(const Duration(seconds: 4));
+      _ffmpegAvailable = res.exitCode == 0;
+    } catch (_) {
+      _ffmpegAvailable = false;
+    }
+    return _ffmpegAvailable!;
+  }
+
+  Future<File?> _dedupe(String key, Future<File?> Function() task) {
+    final existing = _inFlight[key];
+    if (existing != null) return existing;
+    final future = task();
+    _inFlight[key] = future;
+    future.whenComplete(() => _inFlight.remove(key));
+    return future;
+  }
+
+  /// Calculates total bytes used by the PC thumbnail cache.
+  Future<int> getCacheSizeBytes() async {
+    var total = 0;
+    try {
+      final root = Directory(cacheRoot);
+      if (!await root.exists()) return 0;
+      await for (final ent in root.list(recursive: true, followLinks: false)) {
+        if (ent is File) {
+          try {
+            total += await ent.length();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    return total;
+  }
+
+  /// Clears all cached thumbnails (videos & images) on PC.
+  Future<void> clearCache() async {
+    try {
+      final root = Directory(cacheRoot);
+      if (!await root.exists()) return;
+      await for (final ent in root.list(recursive: true, followLinks: false)) {
+        if (ent is File) {
+          try {
+            await ent.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Prunes expired or oversized thumbnail cache files in the background.
+  Future<int> pruneCache({
+    int maxBytes = 1024 * 1024 * 1024,
+    int maxAgeDays = 60,
+  }) async {
+    var removed = 0;
+    try {
+      final root = Directory(cacheRoot);
+      if (!await root.exists()) return 0;
+      final cutoff = DateTime.now().subtract(Duration(days: maxAgeDays));
+      final entries = <({File file, int size, DateTime modified})>[];
+      var total = 0;
+
+      await for (final ent in root.list(recursive: true, followLinks: false)) {
+        if (ent is! File) continue;
+        try {
+          final st = await ent.stat();
+          if (st.modified.isBefore(cutoff)) {
+            await ent.delete();
+            removed++;
+          } else {
+            entries.add((file: ent, size: st.size, modified: st.modified));
+            total += st.size;
+          }
+        } catch (_) {}
+      }
+
+      if (total > maxBytes) {
+        entries.sort((a, b) => a.modified.compareTo(b.modified));
+        for (final e in entries) {
+          if (total <= maxBytes) break;
+          try {
+            await e.file.delete();
+            total -= e.size;
+            removed++;
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    return removed;
+  }
 
   static Future<LocalThumbService> create({String? customCacheDir}) async {
     final localAppData = Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
@@ -90,46 +192,65 @@ class LocalThumbService {
     return '$_imgCacheDir${Platform.pathSeparator}$hash.jpg';
   }
 
-  Future<Uint8List?> getVideoThumb(String absPath) async {
+  /// Returns the cached video thumbnail [File], generating it on demand with
+  /// singleflight deduplication so concurrent requests share one ffmpeg run.
+  Future<File?> getVideoThumbFile(String absPath) async {
     final f = File(absPath);
     if (!await f.exists()) return null;
     final st = await f.stat();
     final dest = File(_videoCachePath(absPath, st));
     if (await dest.exists() && await dest.length() > 0) {
-      return dest.readAsBytes();
+      return dest;
     }
 
-    return _withVideoSlot(() async {
-      if (await dest.exists() && await dest.length() > 0) {
-        return dest.readAsBytes();
-      }
-      final tmpPath = '${dest.path}.part_${DateTime.now().microsecondsSinceEpoch}.jpg';
-      try {
-        final dur = await _probeDuration(absPath);
-        var ok = false;
-        if (dur != null && dur > 0) {
-          ok = await _extractFrame(absPath, tmpPath, ss: (dur * 0.12).clamp(0.2, dur));
+    return _dedupe(dest.path, () {
+      return _withVideoSlot(() async {
+        if (await dest.exists() && await dest.length() > 0) {
+          return dest;
         }
-        if (!ok) {
-          ok = await _extractFrame(absPath, tmpPath);
-        }
-        if (!ok) return null;
-        final tmpFile = File(tmpPath);
-        if (await dest.exists()) {
-          try {
-            await dest.delete();
-          } catch (_) {}
-        }
-        await tmpFile.rename(dest.path);
-        return await dest.readAsBytes();
-      } catch (_) {
+        final tmpPath =
+            '${dest.path}.part_${DateTime.now().microsecondsSinceEpoch}.jpg';
         try {
-          final t = File(tmpPath);
-          if (await t.exists()) await t.delete();
-        } catch (_) {}
-        return null;
-      }
+          final dur = await _probeDuration(absPath);
+          var ok = false;
+          if (dur != null && dur > 0) {
+            ok = await _extractFrame(
+              absPath,
+              tmpPath,
+              ss: (dur * 0.12).clamp(0.2, dur),
+            );
+          }
+          if (!ok) {
+            ok = await _extractFrame(absPath, tmpPath);
+          }
+          if (!ok) return null;
+          final tmpFile = File(tmpPath);
+          if (await dest.exists()) {
+            try {
+              await dest.delete();
+            } catch (_) {}
+          }
+          await tmpFile.rename(dest.path);
+          return dest;
+        } catch (_) {
+          try {
+            final t = File(tmpPath);
+            if (await t.exists()) await t.delete();
+          } catch (_) {}
+          return null;
+        }
+      });
     });
+  }
+
+  Future<Uint8List?> getVideoThumb(String absPath) async {
+    final dest = await getVideoThumbFile(absPath);
+    if (dest == null) return null;
+    try {
+      return await dest.readAsBytes();
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<double?> _probeDuration(String absPath) async {
@@ -183,51 +304,66 @@ class LocalThumbService {
     }
   }
 
-  Future<Uint8List?> getImageThumb(String absPath, {int width = 480}) async {
+  /// Returns the cached image thumbnail [File], generating it on demand with
+  /// singleflight deduplication.
+  Future<File?> getImageThumbFile(String absPath, {int width = 480}) async {
     final f = File(absPath);
     if (!await f.exists()) return null;
     final st = await f.stat();
     final bw = _bucketWidth(width);
     final dest = File(_imgCachePath(absPath, st, bw));
     if (await dest.exists() && await dest.length() > 0) {
-      return dest.readAsBytes();
+      return dest;
     }
 
     final lower = absPath.toLowerCase();
     final isHeic = lower.endsWith('.heic') || lower.endsWith('.heif');
 
-    return _withImgSlot(() async {
-      if (await dest.exists() && await dest.length() > 0) {
-        return dest.readAsBytes();
-      }
-      final tmpPath = '${dest.path}.part_${DateTime.now().microsecondsSinceEpoch}.jpg';
-      try {
-        var ok = false;
-        if (isHeic) {
-          ok = await _resizeHeicViaFfmpeg(absPath, tmpPath, bw);
-        } else {
-          ok = await _resizeWithDartImage(absPath, tmpPath, bw);
-          if (!ok) {
-            ok = await _resizeGenericViaFfmpeg(absPath, tmpPath, bw);
-          }
+    return _dedupe(dest.path, () {
+      return _withImgSlot(() async {
+        if (await dest.exists() && await dest.length() > 0) {
+          return dest;
         }
-        if (!ok) return null;
-        final tmpFile = File(tmpPath);
-        if (await dest.exists()) {
-          try {
-            await dest.delete();
-          } catch (_) {}
-        }
-        await tmpFile.rename(dest.path);
-        return await dest.readAsBytes();
-      } catch (_) {
+        final tmpPath =
+            '${dest.path}.part_${DateTime.now().microsecondsSinceEpoch}.jpg';
         try {
-          final t = File(tmpPath);
-          if (await t.exists()) await t.delete();
-        } catch (_) {}
-        return null;
-      }
+          var ok = false;
+          if (isHeic) {
+            ok = await _resizeHeicViaFfmpeg(absPath, tmpPath, bw);
+          } else {
+            ok = await _resizeWithDartImage(absPath, tmpPath, bw);
+            if (!ok) {
+              ok = await _resizeGenericViaFfmpeg(absPath, tmpPath, bw);
+            }
+          }
+          if (!ok) return null;
+          final tmpFile = File(tmpPath);
+          if (await dest.exists()) {
+            try {
+              await dest.delete();
+            } catch (_) {}
+          }
+          await tmpFile.rename(dest.path);
+          return dest;
+        } catch (_) {
+          try {
+            final t = File(tmpPath);
+            if (await t.exists()) await t.delete();
+          } catch (_) {}
+          return null;
+        }
+      });
     });
+  }
+
+  Future<Uint8List?> getImageThumb(String absPath, {int width = 480}) async {
+    final dest = await getImageThumbFile(absPath, width: width);
+    if (dest == null) return null;
+    try {
+      return await dest.readAsBytes();
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<bool> _resizeWithDartImage(String srcPath, String destPath, int width) async {

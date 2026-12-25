@@ -1,7 +1,9 @@
 package com.avpocket.av_pocket
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioManager
 import android.net.Uri
 import android.net.wifi.WifiManager
@@ -16,11 +18,48 @@ import java.io.File
 class MainActivity : FlutterActivity() {
     private val channelName = "av_pocket/system"
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var systemChannel: MethodChannel? = null
+    private var noisyReceiverRegistered = false
+
+    private val audioNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                runOnUiThread {
+                    systemChannel?.invokeMethod("onAudioBecomingNoisy", null)
+                }
+            }
+        }
+    }
+
+    private fun resolveDeviceDisplayName(): String {
+        val manu = (Build.MANUFACTURER ?: "").trim()
+        val model = (Build.MODEL ?: "").trim()
+        if (model.isEmpty()) return if (manu.isNotEmpty()) manu else "Android 手机"
+        if (manu.isEmpty() || model.lowercase().startsWith(manu.lowercase())) {
+            return model
+        }
+        val prettyManu = manu.replaceFirstChar { it.uppercaseChar() }
+        return "$prettyManu $model"
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
-            .setMethodCallHandler { call, result ->
+        if (!noisyReceiverRegistered) {
+            try {
+                val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    registerReceiver(audioNoisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    @Suppress("DEPRECATION")
+                    registerReceiver(audioNoisyReceiver, filter)
+                }
+                noisyReceiverRegistered = true
+            } catch (_: Exception) {
+            }
+        }
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+        systemChannel = channel
+        channel.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "getBrightness" -> {
                         val b = window.attributes.screenBrightness
@@ -163,12 +202,34 @@ class MainActivity : FlutterActivity() {
                             result.success(false)
                         }
                     }
+                    "setPrivacyScreen" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        runOnUiThread {
+                            if (enabled) {
+                                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                            } else {
+                                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                            }
+                        }
+                        result.success(true)
+                    }
+                    "getDeviceName" -> {
+                        result.success(resolveDeviceDisplayName())
+                    }
                     else -> result.notImplemented()
                 }
             }
     }
 
     override fun onDestroy() {
+        if (noisyReceiverRegistered) {
+            try {
+                unregisterReceiver(audioNoisyReceiver)
+            } catch (_: Exception) {
+            }
+            noisyReceiverRegistered = false
+        }
+        systemChannel = null
         try {
             multicastLock?.takeIf { it.isHeld }?.release()
         } catch (_: Exception) {

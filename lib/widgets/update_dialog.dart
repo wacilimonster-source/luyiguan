@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 
 import '../services/system_channel.dart';
 import '../services/update_service.dart';
+import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../utils/formatters.dart';
 
@@ -11,6 +13,37 @@ Future<void> showUpdateDialog(BuildContext context, UpdateInfo info) {
     barrierDismissible: false,
     builder: (ctx) => _UpdateDialog(info: info),
   );
+}
+
+/// Runs the dual-channel manual update check and surfaces the result: an
+/// update dialog when a newer build exists, otherwise a SnackBar. Shared by
+/// the settings page and the tray menu's "检查更新…" entry.
+Future<UpdateInfo?> checkForUpdateAndPresent(
+  BuildContext context, {
+  void Function(UpdateInfo? result)? onChecked,
+}) async {
+  final state = context.read<AppState>();
+  final res = await UpdateService.checkForUpdate(
+    api: state.isDesktopHost ? null : state.api,
+  );
+  if (!context.mounted) return res;
+  onChecked?.call(res);
+  if (res == null) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('检查更新失败：GitHub 与局域网 PC 均不可达')),
+    );
+  } else if (res.hasUpdate) {
+    await showUpdateDialog(context, res);
+  } else {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '已是最新版本 (v${res.currentVersion}) · 来源：${res.sourceLabel}',
+        ),
+      ),
+    );
+  }
+  return res;
 }
 
 class _UpdateDialog extends StatefulWidget {

@@ -1,7 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
-/// Pure-Dart ISO/IEC 18004 QR Code encoder (Byte mode, ECC Level M, Versions 1..10).
+/// Pure-Dart ISO/IEC 18004 QR Code encoder (Byte mode, ECC Level M, Versions 1..15).
 /// Zero external dependencies; matches the verified Python implementation in `qr_svg.py`.
 class QrCodeEncoder {
   static final List<int> _exp = List<int>.filled(512, 0);
@@ -71,6 +72,11 @@ class QrCodeEncoder {
     8: [154, 22, 2, 38, 2, 39, <int>[6, 24, 42]],
     9: [182, 22, 3, 36, 2, 37, <int>[6, 26, 46]],
     10: [216, 26, 4, 43, 1, 44, <int>[6, 28, 50]],
+    11: [254, 30, 1, 50, 4, 51, <int>[6, 30, 54]],
+    12: [290, 22, 6, 36, 2, 37, <int>[6, 32, 58]],
+    13: [334, 22, 8, 37, 1, 38, <int>[6, 34, 62]],
+    14: [365, 24, 4, 40, 5, 41, <int>[6, 26, 46, 66]],
+    15: [415, 24, 5, 41, 5, 42, <int>[6, 26, 48, 70]],
   };
 
   static int bchFormat(int maskId) {
@@ -93,12 +99,12 @@ class QrCodeEncoder {
   }
 
   static int _selectVersion(int byteLen) {
-    for (var v = 1; v <= 10; v++) {
+    for (var v = 1; v <= 15; v++) {
       final totalData = _verInfoM[v]![0] as int;
       final countBits = v <= 9 ? 8 : 16;
       if (4 + countBits + byteLen * 8 <= totalData * 8) return v;
     }
-    throw ArgumentError('QR text too long for versions 1-10 ($byteLen bytes)');
+    throw ArgumentError('QR text too long for versions 1-15 ($byteLen bytes)');
   }
 
   static List<int> _encodeCodewords(List<int> payload, int version) {
@@ -428,12 +434,37 @@ class QrCodeWidget extends StatelessWidget {
       return Container(
         width: size,
         height: size,
+        padding: const EdgeInsets.all(14),
         alignment: Alignment.center,
         decoration: BoxDecoration(
           color: background,
           borderRadius: BorderRadius.circular(12),
         ),
-        child: const Text('二维码生成失败', style: TextStyle(color: Colors.black54)),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              '二维码生成失败',
+              style: TextStyle(color: Colors.black54, fontSize: 12.5),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: const Color(0xFF0D1017),
+                side: const BorderSide(color: Colors.black26),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              ),
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: data));
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('已复制配对链接')),
+                );
+              },
+              icon: const Icon(Icons.copy_rounded, size: 14),
+              label: const Text('复制链接', style: TextStyle(fontSize: 12)),
+            ),
+          ],
+        ),
       );
     }
     return Container(

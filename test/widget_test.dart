@@ -5,10 +5,13 @@ import 'dart:io';
 import 'package:av_pocket/main.dart' show parseLanPortArg, parseMediaRootArg;
 import 'package:av_pocket/models/catalog_models.dart';
 import 'package:av_pocket/models/server_profile.dart';
+import 'package:av_pocket/screens/all_videos_tab.dart';
 import 'package:av_pocket/screens/collection_detail_screen.dart';
 import 'package:av_pocket/screens/desktop_shell.dart';
 import 'package:av_pocket/screens/image_viewer_screen.dart';
+import 'package:av_pocket/screens/search_screen.dart';
 import 'package:av_pocket/screens/video_player_screen.dart';
+import 'package:av_pocket/server/embedded_lan_server.dart';
 import 'package:av_pocket/server/local_library_scanner.dart';
 import 'package:av_pocket/server/local_media_store.dart';
 import 'package:av_pocket/services/update_service.dart';
@@ -74,12 +77,13 @@ void main() {
   });
 
   group('PairUriPayload', () {
-    test('parses avpocket://pair URI', () {
+    test('parses avpocket://pair URI with multi-IP fallback list', () {
       final p = PairUriPayload.tryParse(
-        'avpocket://pair?host=192.168.1.100&port=8765&pin=654321&name=%E6%88%91%E7%9A%84PC&sid=srv-1',
+        'avpocket://pair?host=192.168.1.100&ips=192.168.1.100,10.0.0.5&port=8765&pin=654321&name=%E6%88%91%E7%9A%84PC&sid=srv-1',
       );
       expect(p, isNotNull);
       expect(p!.host, '192.168.1.100');
+      expect(p.allHosts, ['192.168.1.100', '10.0.0.5']);
       expect(p.port, 8765);
       expect(p.pin, '654321');
       expect(p.name, '我的PC');
@@ -590,6 +594,12 @@ void main() {
         expect(find.text('目录导航'), findsOneWidget);
         expect(find.text('ColAlpha'), findsWidgets);
 
+        // Top bar offers segmented library switch and restored PC sort button
+        expect(find.text('合集'), findsOneWidget);
+        expect(find.text('全部视频'), findsOneWidget);
+        expect(find.text('图集'), findsOneWidget);
+        expect(find.byTooltip('合集排序'), findsOneWidget);
+
         // Tap ColAlpha in the tree (first occurrence is inside the left sidebar tree)
         await tester.tap(find.text('ColAlpha').first);
         await tester.pumpAndSettle();
@@ -606,8 +616,19 @@ void main() {
         expect(find.byType(CollectionDetailScreen), findsOneWidget);
         expect(find.text('b.mp4'), findsOneWidget);
 
+        // Switching to History & Favorites renders single clean header (no duplicate nested AppBar)
+        await tester.tap(find.text('历史'));
+        await tester.pumpAndSettle();
+        expect(find.text('观看记录 & 发现'), findsNothing);
+        expect(find.text('历史与发现'), findsOneWidget);
+
+        await tester.tap(find.text('收藏'));
+        await tester.pumpAndSettle();
+        expect(find.text('收藏与稍后再看'), findsNothing);
+        expect(find.text('收藏与片单'), findsOneWidget);
+
         // Switching sidebar nav tab keeps directory tree visible too
-        await tester.tap(find.text('设置与更新'));
+        await tester.tap(find.text('设置'));
         await tester.pumpAndSettle();
         expect(find.text('目录导航'), findsOneWidget);
         expect(find.text('ColAlpha'), findsOneWidget);
@@ -1023,6 +1044,237 @@ void main() {
         isNull,
       );
     });
+
+    test('slicePlaybackQueue centers window around tapped index past 200', () {
+      final items = List.generate(
+        450,
+        (i) => FileEntry(
+          nodeRel: 'col',
+          fileRel: 'v$i.mp4',
+          name: 'v$i.mp4',
+          size: 100,
+        ),
+      );
+      final sliced = slicePlaybackQueue(items, 250, windowSize: 200);
+      expect(sliced.queue.length, 200);
+      expect(sliced.queue[sliced.initialIndex].name, 'v250.mp4');
+
+      final nearEnd = slicePlaybackQueue(items, 449, windowSize: 200);
+      expect(nearEnd.queue.length, 200);
+      expect(nearEnd.queue[nearEnd.initialIndex].name, 'v449.mp4');
+    });
+
+    test('scoreLanInterface prefers physical LAN over virtual and VPN NICs', () {
+      final wifi = scoreLanInterface('Wi-Fi', '192.168.1.42');
+      final eth = scoreLanInterface('以太网', '10.0.0.15');
+      final wsl = scoreLanInterface('vEthernet (WSL)', '172.24.80.1');
+      final vmware = scoreLanInterface('VMware Network Adapter VMnet8', '192.168.184.1');
+      final clash = scoreLanInterface('Meta', '198.18.0.1');
+      final tailscale = scoreLanInterface('Tailscale', '100.90.1.2');
+
+      expect(wifi, greaterThan(wsl));
+      expect(wifi, greaterThan(vmware));
+      expect(eth, greaterThan(clash));
+      expect(eth, greaterThan(tailscale));
+    });
+
+    test('LocalMediaStore batch mutations and flushSync persist cleanly', () async {
+      final tmp = await Directory.systemTemp.createTemp('avp_batch_store_');
+      try {
+        final store = await LocalMediaStore.open(
+          tmp.path,
+          overrideDataDir: tmp.path,
+        );
+        final favs = store.batchUpdateFavorite('add', 'watch_later', [
+          'a/1.mp4',
+          'a/2.mp4',
+          'a/3.mp4',
+        ]);
+        expect((favs['watch_later'] as List).length, 3);
+        expect(store.batchRecordViews(['a/1.mp4', 'a/2.mp4']), 2);
+        store.flushSync();
+
+        final reloaded = await LocalMediaStore.open(
+          tmp.path,
+          overrideDataDir: tmp.path,
+        );
+        expect((reloaded.getAllFavorites()['watch_later'] as List).length, 3);
+        expect(reloaded.getAllViews().keys, containsAll(['a/1.mp4', 'a/2.mp4']));
+      } finally {
+        await tmp.delete(recursive: true);
+      }
+    });
+
+    test('shouldIgnoreWatchedPath only inspects segments relative to mediaRoot', () {
+      const fixtureRoot = r'F:\AV\av_pocket_e2e_test_20261225\fixture_media';
+      // Parent folder contains "av_pocket" — must NOT suppress events inside mediaRoot!
+      expect(
+        shouldIgnoreWatchedPath(
+          fixtureRoot,
+          r'F:\AV\av_pocket_e2e_test_20261225\fixture_media\01_JAV番号\Col_Alpha\auto_watch_test.mp4',
+        ),
+        isFalse,
+      );
+      // Internal directories inside mediaRoot MUST still be ignored
+      expect(
+        shouldIgnoreWatchedPath(r'F:\AV', r'F:\AV\av_pocket\lib\main.dart'),
+        isTrue,
+      );
+      expect(
+        shouldIgnoreWatchedPath(fixtureRoot, '$fixtureRoot\\_工具\\view_history.json'),
+        isTrue,
+      );
+      expect(
+        shouldIgnoreWatchedPath(fixtureRoot, '$fixtureRoot\\01_JAV番号\\x.tmp'),
+        isTrue,
+      );
+    });
+
+    test('QrCodeEncoder supports long multi-NIC pair URIs (Versions 11-15)', () {
+      const longPairUri =
+          'avpocket://pair?host=192.168.1.178&ips=192.168.1.178%2C192.168.1.216%2C172.25.144.1%2C172.28.32.1%2C100.69.220.4%2C198.18.0.1&port=18765&pin=343565&name=%E9%87%8C%E6%80%AA%E5%85%BD%E7%9A%84PC&sid=0123456789abcdef0123456789abcdef';
+      expect(utf8.encode(longPairUri).length, greaterThan(216));
+      final matrix = QrCodeEncoder.encode(longPairUri);
+      expect(matrix.length, greaterThanOrEqualTo(61));
+      expect((matrix.length - 17) % 4, 0);
+    });
+
+    testWidgets(
+      'DesktopShell handles B shortcut without prior click and expands tree after late catalog load',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({
+          'avp.update.last_check_ms': DateTime.now().millisecondsSinceEpoch,
+        });
+        tester.view.physicalSize = const Size(1400, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final state = AppState();
+        state.initialized = true;
+        // Start with an empty tree (simulating cold start before scan completes)
+        state.catalog = CatalogData.fromJson({
+          'ok': true,
+          'version': 10,
+          'stats': {'cols': 0, 'subs': 0, 'vids': 0, 'imgs': 0, 'other': 0, 'size': 0},
+          'groups': [
+            {'key': 'all', 'label': '全部'},
+          ],
+          'tree': {'name': 'root', 'path': '', 'ncol': 0, 'nchild': 0, 'size': 0, 'children': []},
+          'data': [],
+        });
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<AppState>.value(
+            value: state,
+            child: const MaterialApp(home: DesktopShell()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Single-key B toggles blur without clicking any widget first
+        expect(state.blurCovers, isTrue);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+        await tester.pump();
+        expect(state.blurCovers, isFalse);
+
+        // Now deliver real scanned catalog — root nodes must auto-expand!
+        state.catalog = CatalogData.fromJson({
+          'ok': true,
+          'version': 10,
+          'stats': {'cols': 1, 'subs': 0, 'vids': 1, 'imgs': 0, 'other': 0, 'size': 100},
+          'groups': [
+            {'key': 'all', 'label': '全部'},
+          ],
+          'tree': {
+            'name': 'root',
+            'path': '',
+            'ncol': 1,
+            'nchild': 1,
+            'size': 100,
+            'children': [
+              {
+                'name': '99_CustomLib',
+                'path': '99_CustomLib',
+                'ncol': 1,
+                'nchild': 1,
+                'size': 100,
+                'children': [
+                  {
+                    'name': 'SubMix',
+                    'path': '99_CustomLib/SubMix',
+                    'ncol': 1,
+                    'nchild': 0,
+                    'size': 100,
+                    'children': [],
+                  },
+                ],
+              },
+            ],
+          },
+          'data': [
+            {
+              'name': 'SubMix',
+              'group': 'grp_99',
+              'group_label': '99_CustomLib',
+              'rel_path': '99_CustomLib/SubMix',
+              'win_path': r'F:\Test\99_CustomLib\SubMix',
+              'vids': 1,
+              'imgs': 0,
+              'size': 100,
+              'files': [
+                ['v.mp4', 100],
+              ],
+              'children': [],
+            },
+          ],
+        });
+        state.notifyListeners();
+        await tester.pumpAndSettle();
+
+        // Child node SubMix must be visible because 99_CustomLib auto-expanded
+        expect(find.text('SubMix'), findsWidgets);
+
+        // Open SearchScreen via Ctrl+F and verify Escape closes it
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.keyF);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.keyF);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await tester.pumpAndSettle();
+        expect(find.byType(SearchScreen), findsOneWidget);
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(find.byType(SearchScreen), findsNothing);
+
+        // Simulate active playback on a pushed child route (e.g. VideoPlayerScreen)
+        // and verify Ctrl+Shift+H Boss Key still pauses playback and forces blur on.
+        var pauseCalled = false;
+        state.registerPlaybackControls(
+          onToggle: () => pauseCalled = true,
+          onStop: () {},
+        );
+        state.setPlaybackStatus(title: 'test.mp4', playing: true);
+        state.setBlurCovers(false);
+
+        final nav = tester.state<NavigatorState>(find.byType(Navigator));
+        nav.push(MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('ChildPlayerRoute')),
+        ));
+        await tester.pumpAndSettle();
+        expect(find.text('ChildPlayerRoute'), findsOneWidget);
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.keyH);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.keyH);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await tester.pump();
+
+        expect(pauseCalled, isTrue);
+        expect(state.blurCovers, isTrue);
+      },
+    );
   });
 }
 

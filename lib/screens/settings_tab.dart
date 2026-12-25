@@ -6,6 +6,7 @@ import '../services/update_service.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../utils/formatters.dart';
+import '../widgets/blur_cover_image.dart';
 import '../widgets/update_dialog.dart';
 import 'connect_screen.dart';
 
@@ -19,6 +20,7 @@ class SettingsTab extends StatefulWidget {
 class _SettingsTabState extends State<SettingsTab> {
   String _versionLabel = 'v1.0.0';
   bool _checkingUpdate = false;
+  bool _pickingFolder = false;
   UpdateInfo? _pendingUpdate;
 
   @override
@@ -42,24 +44,15 @@ class _SettingsTabState extends State<SettingsTab> {
     if (_checkingUpdate) return;
     setState(() => _checkingUpdate = true);
     try {
-      final state = context.read<AppState>();
-      final res = await UpdateService.checkForUpdate(
-        api: state.isDesktopHost ? null : state.api,
+      await checkForUpdateAndPresent(
+        context,
+        onChecked: (res) {
+          if (!mounted) return;
+          setState(() {
+            _pendingUpdate = (res != null && res.hasUpdate) ? res : null;
+          });
+        },
       );
-      if (!mounted) return;
-      if (res == null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('检查更新失败：GitHub 与局域网 PC 均不可达')),
-        );
-      } else if (res.hasUpdate) {
-        setState(() => _pendingUpdate = res);
-        await showUpdateDialog(context, res);
-      } else {
-        setState(() => _pendingUpdate = null);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已是最新版本 (v${res.currentVersion}) · 来源：${res.sourceLabel}')),
-        );
-      }
     } finally {
       if (mounted) setState(() => _checkingUpdate = false);
     }
@@ -118,16 +111,25 @@ class _SettingsTabState extends State<SettingsTab> {
                       children: [
                         FilledButton.icon(
                           style: FilledButton.styleFrom(backgroundColor: AppColors.accent),
-                          onPressed: () async {
-                            final picked = await SystemChannel.pickFolderWindows(
-                              initialPath: state.mediaRoot,
-                            );
-                            if (picked != null && picked.isNotEmpty) {
-                              await state.setMediaRoot(picked);
-                            }
-                          },
+                          onPressed: _pickingFolder
+                              ? null
+                              : () async {
+                                  setState(() => _pickingFolder = true);
+                                  try {
+                                    final picked = await SystemChannel.pickFolderWindows(
+                                      initialPath: state.mediaRoot,
+                                    );
+                                    if (picked != null && picked.isNotEmpty) {
+                                      await state.setMediaRoot(picked);
+                                    }
+                                  } finally {
+                                    if (mounted) {
+                                      setState(() => _pickingFolder = false);
+                                    }
+                                  }
+                                },
                           icon: const Icon(Icons.folder_open_rounded, size: 17),
-                          label: const Text('选择媒体库目录'),
+                          label: Text(_pickingFolder ? '正在选择目录…' : '选择媒体库目录'),
                         ),
                         OutlinedButton.icon(
                           onPressed: state.isScanning ? null : () => state.rescanLibrary(),
@@ -225,7 +227,11 @@ class _SettingsTabState extends State<SettingsTab> {
                 SwitchListTile(
                   secondary: const Icon(Icons.blur_on_rounded, color: AppColors.green),
                   title: const Text('封面隐私模糊'),
-                  subtitle: const Text('默认高斯模糊，长按单张封面可临时清晰预览'),
+                  subtitle: Text(
+                    state.isDesktopHost
+                        ? '默认高斯模糊，悬停封面自动清晰预览（快捷键 B 一键切换）'
+                        : '默认高斯模糊，长按单张封面可临时清晰预览',
+                  ),
                   value: state.blurCovers,
                   onChanged: state.setBlurCovers,
                 ),
@@ -233,21 +239,31 @@ class _SettingsTabState extends State<SettingsTab> {
                 SwitchListTile(
                   secondary: const Icon(Icons.shield_outlined, color: AppColors.amber),
                   title: const Text('只读保护模式'),
-                  subtitle: const Text('开启后隐藏所有删除和重命名入口，防止躺看误操作'),
+                  subtitle: const Text('开启后隐藏所有删除和重命名入口，防止误操作'),
                   value: state.readOnlyMode,
                   onChanged: state.setReadOnlyMode,
                 ),
-                const Divider(),
-                SwitchListTile(
-                  secondary: const Icon(Icons.grid_view_rounded, color: AppColors.accent),
-                  title: const Text('首页双列卡片'),
-                  value: state.homeTwoColumns,
-                  onChanged: state.setHomeTwoColumns,
-                ),
+                if (!state.isDesktopHost) ...[
+                  const Divider(),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.privacy_tip_outlined, color: AppColors.green),
+                    title: const Text('防截屏与切后台隐私保护'),
+                    subtitle: const Text('阻止系统截屏，并在多任务切换界面隐藏应用画面'),
+                    value: state.privacyScreenProtect,
+                    onChanged: state.setPrivacyScreenProtect,
+                  ),
+                  const Divider(),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.grid_view_rounded, color: AppColors.accent),
+                    title: const Text('首页双列卡片'),
+                    value: state.homeTwoColumns,
+                    onChanged: state.setHomeTwoColumns,
+                  ),
+                ],
                 const Divider(),
                 SwitchListTile(
                   secondary: const Icon(Icons.view_module_rounded, color: AppColors.accent),
-                  title: const Text('合集详情默认大图网格'),
+                  title: const Text('合集详情默认网格视图'),
                   value: state.detailGridMode,
                   onChanged: state.setDetailGridMode,
                 ),
@@ -316,30 +332,89 @@ class _SettingsTabState extends State<SettingsTab> {
             ),
           ),
 
-          if (!state.isDesktopHost) ...[
+          if (state.isDesktopHost) ...[
             const SizedBox(height: 16),
-            const _GroupTitle('私有缓存（不污染系统相册）'),
+            const _GroupTitle('桌面与托盘'),
             Card(
-              child: ListTile(
-                leading: const Icon(Icons.cleaning_services_outlined, color: AppColors.muted),
-                title: const Text('缩略图与图片私有缓存'),
-                subtitle: Text(
-                  '当前占用：${fmtSize(state.cacheSizeBytes)} · 已写入 .nomedia 防止相册扫描',
-                  style: const TextStyle(color: AppColors.muted, fontSize: 12),
-                ),
-                trailing: TextButton(
-                  onPressed: () async {
-                    await state.clearPrivateCache();
-                    if (!context.mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('已清空本地私有缓存')),
-                    );
-                  },
-                  child: const Text('清空'),
-                ),
+              child: Column(
+                children: [
+                  SwitchListTile(
+                    secondary: const Icon(
+                      Icons.minimize_rounded,
+                      color: AppColors.green,
+                    ),
+                    title: const Text('关闭窗口时最小化到系统托盘'),
+                    subtitle: const Text(
+                      '保持局域网服务、扫描与播放后台运行；右键托盘图标选择「退出」可完全关闭',
+                      style: TextStyle(color: AppColors.muted, fontSize: 12),
+                    ),
+                    value: state.closeToTray,
+                    onChanged: state.setCloseToTray,
+                  ),
+                  const Divider(),
+                  ListTile(
+                    leading: const Icon(
+                      Icons.move_to_inbox_rounded,
+                      color: AppColors.accent,
+                    ),
+                    title: const Text('立即隐藏到托盘'),
+                    subtitle: const Text(
+                      '左键单击托盘图标恢复窗口 · 右键打开菜单',
+                      style: TextStyle(color: AppColors.muted, fontSize: 12),
+                    ),
+                    trailing: const Icon(
+                      Icons.chevron_right_rounded,
+                      color: AppColors.muted,
+                    ),
+                    onTap: SystemChannel.hideToTray,
+                  ),
+                ],
               ),
             ),
           ],
+
+          const SizedBox(height: 16),
+          _GroupTitle(state.isDesktopHost ? '本地缩略图缓存' : '私有缓存（不污染系统相册）'),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.cleaning_services_outlined, color: AppColors.muted),
+                  title: Text(state.isDesktopHost ? '桌面缩略图缓存' : '缩略图与图片私有缓存'),
+                  subtitle: Text(
+                    state.isDesktopHost
+                        ? '当前占用：${fmtSize(state.cacheSizeBytes)} · 自动按 1GB / 60天淘汰过期缓存'
+                        : '当前占用：${fmtSize(state.cacheSizeBytes)} · 已写入 .nomedia 防止相册扫描',
+                    style: const TextStyle(color: AppColors.muted, fontSize: 12),
+                  ),
+                  trailing: TextButton(
+                    onPressed: () async {
+                      await state.clearPrivateCache();
+                      if (state.isDesktopHost) {
+                        BlurCoverImage.clearDesktopMemoryCache();
+                      }
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('已清空缩略图缓存')),
+                      );
+                    },
+                    child: const Text('清空'),
+                  ),
+                ),
+                if (state.isDesktopHost && state.ffmpegAvailable == false) ...[
+                  const Divider(),
+                  const ListTile(
+                    leading: Icon(Icons.warning_amber_rounded, color: AppColors.amber),
+                    title: Text('未检测到 FFmpeg'),
+                    subtitle: Text(
+                      '系统 PATH 中未找到 ffmpeg/ffprobe，视频封面抽帧暂不可用；安装 FFmpeg 后重启即可自动生成视频缩略图。',
+                      style: TextStyle(color: AppColors.muted, fontSize: 12),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
 
           const SizedBox(height: 16),
           const _GroupTitle('关于与更新'),

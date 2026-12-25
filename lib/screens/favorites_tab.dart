@@ -11,8 +11,13 @@ import 'image_viewer_screen.dart';
 import 'video_player_screen.dart';
 
 class FavoritesTab extends StatelessWidget {
+  final bool desktopMode;
   final ValueChanged<String>? onOpenCollection;
-  const FavoritesTab({super.key, this.onOpenCollection});
+  const FavoritesTab({
+    super.key,
+    this.desktopMode = false,
+    this.onOpenCollection,
+  });
 
   void _openCollection(BuildContext context, String relPath) {
     final cb = onOpenCollection;
@@ -43,27 +48,47 @@ class FavoritesTab extends StatelessWidget {
     final state = context.watch<AppState>();
     final fav = state.favorites;
 
+    final tabBar = TabBar(
+      isScrollable: desktopMode,
+      tabAlignment: desktopMode ? TabAlignment.start : TabAlignment.fill,
+      indicatorColor: AppColors.accent,
+      dividerColor: AppColors.border,
+      labelColor: AppColors.text,
+      unselectedLabelColor: AppColors.muted,
+      tabs: [
+        Tab(text: '稍后再看 (${fav.watchLater.length})'),
+        Tab(text: '收藏媒体 (${fav.files.length})'),
+        Tab(text: '收藏合集 (${fav.collections.length})'),
+      ],
+    );
+
     return DefaultTabController(
       length: 3,
       child: Scaffold(
-        appBar: AppBar(
-          title: const Text('收藏与稍后再看'),
-          bottom: TabBar(
-            indicatorColor: AppColors.accent,
-            labelColor: AppColors.text,
-            unselectedLabelColor: AppColors.muted,
-            tabs: [
-              Tab(text: '稍后再看 (${fav.watchLater.length})'),
-              Tab(text: '收藏媒体 (${fav.files.length})'),
-              Tab(text: '收藏合集 (${fav.collections.length})'),
-            ],
-          ),
-        ),
-        body: TabBarView(
+        appBar: desktopMode
+            ? null
+            : AppBar(
+                title: const Text('收藏与稍后再看'),
+                bottom: tabBar,
+              ),
+        body: Column(
           children: [
-            _buildWatchLaterTab(context, state),
-            _buildFilesTab(context, state),
-            _buildCollectionsTab(context, state),
+            if (desktopMode)
+              Container(
+                color: AppColors.panel,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                alignment: Alignment.centerLeft,
+                child: tabBar,
+              ),
+            Expanded(
+              child: TabBarView(
+                children: [
+                  _buildWatchLaterTab(context, state),
+                  _buildFilesTab(context, state),
+                  _buildCollectionsTab(context, state),
+                ],
+              ),
+            ),
           ],
         ),
       ),

@@ -99,6 +99,7 @@ class DiscoveredServer {
 
 class PairUriPayload {
   final String host;
+  final List<String> candidateHosts;
   final int port;
   final String pin;
   final String name;
@@ -106,13 +107,29 @@ class PairUriPayload {
 
   const PairUriPayload({
     required this.host,
+    this.candidateHosts = const [],
     required this.port,
     required this.pin,
     required this.name,
     required this.serverId,
   });
 
-  /// Parses `avpocket://pair?host=192.168.1.178&port=8765&pin=123456&name=...&sid=...`.
+  /// All candidate IPs to try when pairing, primary host first.
+  List<String> get allHosts {
+    final out = <String>[];
+    void addIfValid(String ip) {
+      final t = ip.trim();
+      if (t.isNotEmpty && !out.contains(t)) out.add(t);
+    }
+
+    addIfValid(host);
+    for (final h in candidateHosts) {
+      addIfValid(h);
+    }
+    return out;
+  }
+
+  /// Parses `avpocket://pair?host=192.168.1.178&ips=192.168.1.178,10.0.0.5&port=8765&pin=123456&name=...&sid=...`.
   static PairUriPayload? tryParse(String raw) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return null;
@@ -124,8 +141,20 @@ class PairUriPayload {
       final pin = (uri.queryParameters['pin'] ?? '').trim();
       final name = (uri.queryParameters['name'] ?? '我的电脑').trim();
       final sid = (uri.queryParameters['sid'] ?? '').trim();
+      final rawIps = (uri.queryParameters['ips'] ?? '')
+          .split(',')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
       if (host.isEmpty || pin.isEmpty) return null;
-      return PairUriPayload(host: host, port: port, pin: pin, name: name, serverId: sid);
+      return PairUriPayload(
+        host: host,
+        candidateHosts: rawIps,
+        port: port,
+        pin: pin,
+        name: name,
+        serverId: sid,
+      );
     }
     // Also support scanning the APK download URL `http://ip:port/apk?pin=123456`
     if ((uri.scheme == 'http' || uri.scheme == 'https') && uri.queryParameters.containsKey('pin')) {

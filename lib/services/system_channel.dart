@@ -5,6 +5,137 @@ import 'package:flutter/services.dart';
 class SystemChannel {
   static const MethodChannel _ch = MethodChannel('av_pocket/system');
 
+  static void Function(String event, String action)? _trayEventHandler;
+  static void Function()? _audioNoisyHandler;
+  static bool _channelHandlerBound = false;
+
+  static void _ensureNativeHandler() {
+    if (_channelHandlerBound) return;
+    _channelHandlerBound = true;
+    _ch.setMethodCallHandler(_handleNativeCall);
+  }
+
+  /// Registers the callback that receives tray events pushed from Win32
+  /// (`hidden`, `shown`, `action`, `balloon_click`).
+  static void setTrayEventHandler(
+    void Function(String event, String action)? handler,
+  ) {
+    _trayEventHandler = handler;
+    if (Platform.isWindows) {
+      _ensureNativeHandler();
+    }
+  }
+
+  /// Registers the callback invoked on Android when headphones / Bluetooth
+  /// audio disconnect (`ACTION_AUDIO_BECOMING_NOISY`).
+  static void setAudioBecomingNoisyHandler(void Function()? handler) {
+    _audioNoisyHandler = handler;
+    if (Platform.isAndroid) {
+      _ensureNativeHandler();
+    }
+  }
+
+  static Future<dynamic> _handleNativeCall(MethodCall call) async {
+    if (call.method == 'onTrayEvent') {
+      var event = '';
+      var action = '';
+      final args = call.arguments;
+      if (args is Map) {
+        event = (args['event'] ?? '').toString();
+        action = (args['action'] ?? '').toString();
+      }
+      _trayEventHandler?.call(event, action);
+    } else if (call.method == 'onAudioBecomingNoisy') {
+      _audioNoisyHandler?.call();
+    }
+    return null;
+  }
+
+  static Future<bool> setPrivacyScreen(bool enabled) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final res = await _ch.invokeMethod<bool>(
+        'setPrivacyScreen',
+        {'enabled': enabled},
+      );
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<String> getDeviceName() async {
+    if (Platform.isWindows) return Platform.localHostname;
+    try {
+      final res = await _ch.invokeMethod<String>('getDeviceName');
+      final trimmed = (res ?? '').trim();
+      if (trimmed.isNotEmpty) return trimmed;
+    } catch (_) {}
+    return 'Android 手机';
+  }
+
+  static Future<void> setCloseToTray(bool enabled) async {
+    if (!Platform.isWindows) return;
+    try {
+      await _ch.invokeMethod('setCloseToTray', {'enabled': enabled});
+    } catch (_) {}
+  }
+
+  static Future<void> hideToTray() async {
+    if (!Platform.isWindows) return;
+    try {
+      await _ch.invokeMethod('hideToTray');
+    } catch (_) {}
+  }
+
+  static Future<void> showMainWindow() async {
+    if (!Platform.isWindows) return;
+    try {
+      await _ch.invokeMethod('showMainWindow');
+    } catch (_) {}
+  }
+
+  static Future<void> updateTrayState({
+    required String tooltip,
+    required bool serverRunning,
+    required bool hasPlayback,
+    required bool playing,
+    required String playbackTitle,
+  }) async {
+    if (!Platform.isWindows) return;
+    try {
+      await _ch.invokeMethod('setTrayState', {
+        'tooltip': tooltip,
+        'serverRunning': serverRunning,
+        'hasPlayback': hasPlayback,
+        'playing': playing,
+        'playbackTitle': playbackTitle,
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> showTrayBalloon({
+    required String title,
+    required String body,
+    String action = '',
+  }) async {
+    if (!Platform.isWindows) return;
+    try {
+      await _ch.invokeMethod('showTrayBalloon', {
+        'title': title,
+        'body': body,
+        'action': action,
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> quitApp() async {
+    if (!Platform.isWindows) return;
+    try {
+      await _ch.invokeMethod('quitApp');
+    } catch (_) {}
+  }
+
   static Future<double> getBrightness() async {
     try {
       final res = await _ch.invokeMethod<double>('getBrightness');
@@ -155,6 +286,21 @@ class SystemChannel {
 
   static Future<String?> pickFolderWindows({String initialPath = ''}) async {
     if (!Platform.isWindows) return null;
+    // Prefer modern native Win32 COM IFileOpenDialog (FOS_PICKFOLDERS)
+    try {
+      final native = await _ch.invokeMethod<String>(
+        'pickFolder',
+        {'initialPath': initialPath},
+      );
+      if (native != null && native.trim().isNotEmpty) {
+        return native.trim();
+      }
+      return null;
+    } on MissingPluginException {
+      // Fallback to PowerShell below if running against an older runner binary
+    } catch (_) {
+      return null;
+    }
     try {
       final escaped = initialPath.replaceAll("'", "''");
       final script =

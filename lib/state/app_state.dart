@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -13,6 +14,7 @@ import '../server/local_media_store.dart';
 import '../server/local_thumb_service.dart';
 import '../services/api_client.dart';
 import '../services/private_cache_manager.dart';
+import '../services/system_channel.dart';
 import '../utils/formatters.dart';
 import '../utils/media_sort.dart';
 
@@ -37,6 +39,46 @@ String? pickExistingMediaRoot({
   return null;
 }
 
+/// Returns true if a filesystem watch event inside [mediaRoot] should be
+/// ignored (internal tool/metadata folders or temporary partial files).
+///
+/// Only segments *relative* to [mediaRoot] are inspected so a parent folder
+/// outside the library (for example `F:\AV\av_pocket_e2e_test\fixture_media`)
+/// never suppresses events inside the library itself.
+bool shouldIgnoreWatchedPath(String mediaRoot, String eventPath) {
+  final normRoot =
+      mediaRoot.replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '').toLowerCase();
+  final normEvent = eventPath.replaceAll('\\', '/').toLowerCase();
+
+  String rel;
+  if (normRoot.isNotEmpty && normEvent == normRoot) {
+    return true;
+  } else if (normRoot.isNotEmpty && normEvent.startsWith('$normRoot/')) {
+    rel = normEvent.substring(normRoot.length + 1);
+  } else {
+    rel = normEvent;
+  }
+
+  if (rel.endsWith('.tmp') || rel.endsWith('.part')) return true;
+
+  const ignoredSegments = {
+    '_工具',
+    '.git',
+    'av_pocket',
+    '\$recycle.bin',
+    'system volume information',
+    'node_modules',
+    '__pycache__',
+  };
+  for (final seg in rel.split('/')) {
+    if (seg.isEmpty) continue;
+    if (seg.startsWith('.') || ignoredSegments.contains(seg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 class AppState extends ChangeNotifier {
   static const _kProfiles = 'avp.profiles';
   static const _kActiveProfileId = 'avp.active_profile_id';
@@ -55,6 +97,12 @@ class AppState extends ChangeNotifier {
   static const _kMediaRoot = 'avp.desktop.media_root';
   static const _kLanPort = 'avp.desktop.lan_port';
   static const _kLanEnabled = 'avp.desktop.lan_enabled';
+  static const _kSelectedLanIp = 'avp.desktop.selected_lan_ip';
+  static const _kCloseToTray = 'avp.desktop.close_to_tray';
+  static const _kTrayHintShown = 'avp.desktop.tray_hint_shown';
+  static const _kPrivacyScreenProtect = 'avp.privacy_screen_protect';
+  static const _kDesktopVolume = 'avp.desktop.volume';
+  static const _kPlayerFitMode = 'avp.player.fit_mode';
 
   SharedPreferences? _prefs;
   bool initialized = false;
@@ -68,11 +116,30 @@ class AppState extends ChangeNotifier {
   bool lanServerEnabled = true;
   bool isScanning = false;
   List<String> lanIps = [];
+  String _selectedLanIp = '';
   LocalMediaStore? _localStore;
   LocalThumbService? _thumbService;
   EmbeddedLanServer? _lanServer;
+  StreamSubscription<FileSystemEvent>? _dirWatchSub;
+  Timer? _dirWatchDebounce;
+  DateTime _suppressWatchUntil = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // Android live SSE sync
+  HttpClient? _sseClient;
+  StreamSubscription<String>? _sseSub;
+  Timer? _sseReconnectTimer;
+  int _sseRetrySec = 3;
+  bool _sseRunning = false;
 
   bool get isLanServerRunning => _lanServer?.isRunning == true;
+  bool? get ffmpegAvailable => _thumbService?.ffmpegAvailable;
+  String get primaryLanIp {
+    if (_selectedLanIp.isNotEmpty && lanIps.contains(_selectedLanIp)) {
+      return _selectedLanIp;
+    }
+    return lanIps.isNotEmpty ? lanIps.first : '127.0.0.1';
+  }
+
   String get pairingPin => _localStore?.pin ?? '';
   String get serverId => _localStore?.serverId ?? '';
   bool get hasLocalApk =>
@@ -108,12 +175,26 @@ class AppState extends ChangeNotifier {
   /// Phone only: automatically switch to landscape for landscape-shaped
   /// videos. Off by default so playback keeps the device's current direction.
   bool autoLandscapePlayback = false;
+  bool privacyScreenProtect = false;
+  double desktopVolume = 100.0;
+  int playerFitModeIndex = 0;
   String activeGroup = 'all';
   String sortMode = 'size';
   String activeBranchFilter = '';
 
   // Private cache stats
   int cacheSizeBytes = 0;
+
+  // Desktop tray integration
+  bool closeToTray = true;
+  bool trayHintShown = false;
+  String? playbackTitle;
+  bool playbackPlaying = false;
+  void Function()? _playbackToggleHandler;
+  void Function()? _playbackStopHandler;
+  bool _shuttingDown = false;
+
+  bool get hasActivePlayback => playbackTitle != null;
 
   // ---------- Init & Persistence ----------
   Future<void> init({String? initialMediaRoot, int? initialLanPort}) async {
@@ -128,6 +209,9 @@ class AppState extends ChangeNotifier {
     autoPlayNext = _prefs?.getBool(_kAutoPlayNext) ?? true;
     autoLandscapePlayback =
         _prefs?.getBool(_kAutoLandscapePlayback) ?? false;
+    privacyScreenProtect = _prefs?.getBool(_kPrivacyScreenProtect) ?? false;
+    desktopVolume = (_prefs?.getDouble(_kDesktopVolume) ?? 100.0).clamp(0, 100);
+    playerFitModeIndex = (_prefs?.getInt(_kPlayerFitMode) ?? 0).clamp(0, 2);
     activeGroup = _prefs?.getString(_kActiveGroup) ?? 'all';
     sortMode = _prefs?.getString(_kSortMode) ?? 'size';
     lanPort = _prefs?.getInt(_kLanPort) ?? EmbeddedLanServer.defaultHttpPort;
@@ -138,12 +222,19 @@ class AppState extends ChangeNotifier {
       lanUdpPort = lanPort + 1;
     }
     lanServerEnabled = _prefs?.getBool(_kLanEnabled) ?? true;
+    _selectedLanIp = _prefs?.getString(_kSelectedLanIp) ?? '';
+    closeToTray = _prefs?.getBool(_kCloseToTray) ?? true;
+    trayHintShown = _prefs?.getBool(_kTrayHintShown) ?? false;
 
     if (isDesktopHost) {
       await _initDesktopHost(initialMediaRoot: initialMediaRoot);
       initialized = true;
       notifyListeners();
       return;
+    }
+
+    if (Platform.isAndroid && privacyScreenProtect) {
+      unawaited(SystemChannel.setPrivacyScreen(true));
     }
 
     // Android remote client init
@@ -257,6 +348,140 @@ class AppState extends ChangeNotifier {
 
     // Trigger live filesystem scan in background Isolate (replaces 目录总览.html)
     Future.microtask(() => rescanLibrary(silent: cached != null));
+    _startDirWatcher();
+    // Background health & cache maintenance
+    unawaited(_thumbService!.checkFfmpegAvailable().then((_) => notifyListeners()));
+    unawaited(_thumbService!.pruneCache().then((_) => refreshCacheSize()));
+  }
+
+  void _startDirWatcher() {
+    _stopDirWatcher();
+    if (!isDesktopHost || mediaRoot.isEmpty) return;
+    try {
+      final dir = Directory(mediaRoot);
+      if (!dir.existsSync()) return;
+      _dirWatchSub = dir.watch(recursive: true).listen(
+        (event) {
+          if (DateTime.now().isBefore(_suppressWatchUntil)) return;
+          if (shouldIgnoreWatchedPath(mediaRoot, event.path)) {
+            return;
+          }
+          _dirWatchDebounce?.cancel();
+          _dirWatchDebounce = Timer(const Duration(milliseconds: 2500), () {
+            if (!_shuttingDown) {
+              unawaited(rescanLibrary(silent: true));
+            }
+          });
+        },
+        onError: (_) {},
+      );
+    } catch (_) {}
+  }
+
+  void _stopDirWatcher() {
+    _dirWatchDebounce?.cancel();
+    _dirWatchDebounce = null;
+    _dirWatchSub?.cancel();
+    _dirWatchSub = null;
+  }
+
+  void _startSse() {
+    if (isDesktopHost || _api == null || _sseRunning) return;
+    _sseRunning = true;
+    _sseRetrySec = 3;
+    unawaited(_connectSseLoop());
+  }
+
+  void _stopSse() {
+    _sseRunning = false;
+    _sseReconnectTimer?.cancel();
+    _sseReconnectTimer = null;
+    _sseSub?.cancel();
+    _sseSub = null;
+    try {
+      _sseClient?.close(force: true);
+    } catch (_) {}
+    _sseClient = null;
+  }
+
+  Future<void> _connectSseLoop() async {
+    if (!_sseRunning || _api == null || isDesktopHost) return;
+    final api = _api!;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+    _sseClient = client;
+    try {
+      final req = await client.getUrl(api.eventsUri());
+      api.authHeaders.forEach((k, v) => req.headers.set(k, v));
+      req.headers.set('Accept', 'text/event-stream');
+      final resp = await req.close();
+      if (resp.statusCode != 200) {
+        client.close(force: true);
+        _scheduleSseReconnect();
+        return;
+      }
+      _sseRetrySec = 3;
+      final stream = resp
+          .transform(utf8.decoder)
+          .transform(const LineSplitter());
+      _sseSub = stream.listen(
+        (line) {
+          if (!line.startsWith('data:')) return;
+          final raw = line.substring(5).trim();
+          if (raw.isEmpty) return;
+          try {
+            final obj = jsonDecode(raw);
+            if (obj is! Map) return;
+            final type = (obj['type'] ?? '').toString();
+            if (type == 'catalog_updated') {
+              unawaited(refreshAll());
+            } else if (type == 'views_updated' || type == 'favorites_updated') {
+              unawaited(refreshViewsAndFavorites());
+            }
+          } catch (_) {}
+        },
+        onError: (_) => _scheduleSseReconnect(),
+        onDone: () => _scheduleSseReconnect(),
+        cancelOnError: true,
+      );
+    } catch (_) {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+      _scheduleSseReconnect();
+    }
+  }
+
+  void _scheduleSseReconnect() {
+    _sseSub?.cancel();
+    _sseSub = null;
+    if (!_sseRunning || _api == null) return;
+    final wait = _sseRetrySec;
+    _sseRetrySec = min(30, _sseRetrySec * 2);
+    _sseReconnectTimer?.cancel();
+    _sseReconnectTimer = Timer(Duration(seconds: wait), () {
+      if (_sseRunning) unawaited(_connectSseLoop());
+    });
+  }
+
+  /// Directly resolves a cached local thumbnail file on Windows PC without
+  /// going through localhost HTTP — works even when the LAN server is stopped.
+  Future<File?> resolveThumbFile(String relPath, {int width = 480}) async {
+    if (!isDesktopHost || _thumbService == null || relPath.isEmpty) return null;
+    final abs = resolveLocalPath(relPath);
+    if (isVideoName(abs)) {
+      return _thumbService!.getVideoThumbFile(abs);
+    }
+    if (isImageName(abs)) {
+      return _thumbService!.getImageThumbFile(abs, width: width);
+    }
+    return null;
+  }
+
+  void setSelectedLanIp(String ip) {
+    if (_selectedLanIp == ip) return;
+    _selectedLanIp = ip;
+    _prefs?.setString(_kSelectedLanIp, ip);
+    notifyListeners();
   }
 
   void _onServerDataMutated() {
@@ -300,7 +525,7 @@ class AppState extends ChangeNotifier {
     try {
       final raw = await LocalLibraryScanner.scanToRawJson(mediaRoot);
       await LocalLibraryScanner.saveCache(_localStore!.catalogCachePath, raw);
-      _lanServer?.updateCatalog(raw);
+      _lanServer?.updateCatalog(raw, broadcast: true);
       catalog = CatalogData.fromJson(raw);
       _loadLocalStoreIntoState();
       lanIps = await EmbeddedLanServer.getLanIps();
@@ -317,6 +542,8 @@ class AppState extends ChangeNotifier {
   Future<void> setMediaRoot(String newRoot) async {
     if (!isDesktopHost) return;
     if (!Directory(newRoot).existsSync()) return;
+    _stopDirWatcher();
+    _localStore?.flushSync();
     mediaRoot = newRoot;
     await _prefs?.setString(_kMediaRoot, newRoot);
     await _lanServer?.stop();
@@ -377,6 +604,7 @@ class AppState extends ChangeNotifier {
       profiles.insert(0, profile);
     }
     if (activate) {
+      _stopSse();
       activeProfile = profile;
       _api?.dispose();
       _api = ApiClient(profile);
@@ -397,6 +625,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> switchProfile(ServerProfile profile) async {
+    _stopSse();
     activeProfile = profile;
     _api?.dispose();
     _api = ApiClient(profile);
@@ -419,6 +648,7 @@ class AppState extends ChangeNotifier {
   Future<void> removeProfile(String id) async {
     profiles.removeWhere((p) => p.id == id);
     if (activeProfile?.id == id) {
+      _stopSse();
       _api?.dispose();
       if (profiles.isNotEmpty) {
         activeProfile = profiles.first;
@@ -480,6 +710,7 @@ class AppState extends ChangeNotifier {
       ]);
       views = results[0] as Map<String, ViewRecord>;
       favorites = results[1] as FavoritesState;
+      _startSse();
     } on ApiException catch (e) {
       if (e.statusCode == 401) {
         authExpired = true;
@@ -581,6 +812,90 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setPrivacyScreenProtect(bool v) {
+    if (privacyScreenProtect == v) return;
+    privacyScreenProtect = v;
+    _prefs?.setBool(_kPrivacyScreenProtect, v);
+    if (Platform.isAndroid) {
+      unawaited(SystemChannel.setPrivacyScreen(v));
+    }
+    notifyListeners();
+  }
+
+  void setDesktopVolume(double v) {
+    final clamped = v.clamp(0.0, 100.0);
+    if ((desktopVolume - clamped).abs() < 0.01) return;
+    desktopVolume = clamped;
+    _prefs?.setDouble(_kDesktopVolume, clamped);
+  }
+
+  void setPlayerFitModeIndex(int idx) {
+    final clamped = idx.clamp(0, 2);
+    if (playerFitModeIndex == clamped) return;
+    playerFitModeIndex = clamped;
+    _prefs?.setInt(_kPlayerFitMode, clamped);
+  }
+
+  void setCloseToTray(bool v) {
+    if (closeToTray == v) return;
+    closeToTray = v;
+    _prefs?.setBool(_kCloseToTray, v);
+    notifyListeners();
+  }
+
+  /// Called by the tray bridge after the first hide-to-tray balloon is shown.
+  void markTrayHintShown() {
+    if (trayHintShown) return;
+    trayHintShown = true;
+    _prefs?.setBool(_kTrayHintShown, true);
+  }
+
+  // ---------- Active playback bridge (desktop tray controls) ----------
+  void registerPlaybackControls({
+    required void Function() onToggle,
+    required void Function() onStop,
+  }) {
+    _playbackToggleHandler = onToggle;
+    _playbackStopHandler = onStop;
+  }
+
+  void unregisterPlaybackControls() {
+    _playbackToggleHandler = null;
+    _playbackStopHandler = null;
+  }
+
+  void setPlaybackStatus({String? title, required bool playing}) {
+    if (playbackTitle == title && playbackPlaying == playing) return;
+    playbackTitle = title;
+    playbackPlaying = playing;
+    notifyListeners();
+  }
+
+  void toggleActivePlayback() {
+    _playbackToggleHandler?.call();
+  }
+
+  /// Best-effort cleanup before the process exits from the tray menu.
+  Future<void> shutdown() async {
+    if (_shuttingDown) return;
+    _shuttingDown = true;
+    _stopDirWatcher();
+    _stopSse();
+    try {
+      _playbackStopHandler?.call();
+    } catch (_) {}
+    _playbackToggleHandler = null;
+    _playbackStopHandler = null;
+    try {
+      _localStore?.flushSync();
+    } catch (_) {}
+    try {
+      await _lanServer?.stop();
+    } catch (_) {}
+    _api?.dispose();
+    _api = null;
+  }
+
   void setActiveGroup(String g) {
     activeGroup = g;
     activeBranchFilter = '';
@@ -601,7 +916,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> refreshCacheSize() async {
     if (isDesktopHost) {
-      cacheSizeBytes = 0;
+      cacheSizeBytes = await (_thumbService?.getCacheSizeBytes() ?? Future.value(0));
       notifyListeners();
       return;
     }
@@ -610,7 +925,11 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> clearPrivateCache() async {
-    if (isDesktopHost) return;
+    if (isDesktopHost) {
+      await _thumbService?.clearCache();
+      await refreshCacheSize();
+      return;
+    }
     await PrivateCacheManager.clearAllCache();
     await refreshCacheSize();
   }
@@ -622,6 +941,7 @@ class AppState extends ChangeNotifier {
     if (isDesktopHost && _localStore != null) {
       final rec = _localStore!.recordView(viewKey);
       views[viewKey] = ViewRecord.fromJson(rec);
+      _lanServer?.broadcastEvent('views_updated');
       notifyListeners();
       return;
     }
@@ -656,6 +976,7 @@ class AppState extends ChangeNotifier {
         markViewed: markViewed,
       );
       views[viewKey] = ViewRecord.fromJson(rec);
+      _lanServer?.broadcastEvent('views_updated');
       notifyListeners();
       return;
     }
@@ -697,6 +1018,7 @@ class AppState extends ChangeNotifier {
     if (isDesktopHost && _localStore != null) {
       _localStore!.deleteViewEntry(key, clearProgressOnly: clearProgressOnly);
       _loadLocalStoreIntoState();
+      _lanServer?.broadcastEvent('views_updated');
       notifyListeners();
       return;
     }
@@ -730,6 +1052,7 @@ class AppState extends ChangeNotifier {
     if (isDesktopHost && _localStore != null) {
       final res = _localStore!.updateFavorite(action, bucket, key);
       favorites = FavoritesState.fromJson(res.favorites);
+      _lanServer?.broadcastEvent('favorites_updated');
       notifyListeners();
       return res.active;
     }
@@ -748,18 +1071,90 @@ class AppState extends ChangeNotifier {
     return false;
   }
 
+  Future<void> batchToggleFavorite(
+    String bucket,
+    List<String> keys, {
+    String action = 'add',
+  }) async {
+    if (keys.isEmpty) return;
+    if (isDesktopHost && _localStore != null) {
+      final favs = _localStore!.batchUpdateFavorite(action, bucket, keys);
+      favorites = FavoritesState.fromJson(favs);
+      _lanServer?.broadcastEvent('favorites_updated');
+      notifyListeners();
+      return;
+    }
+    final res = await _api?.batchUpdateFavorite(
+      action: action,
+      bucket: bucket,
+      keys: keys,
+    );
+    if (res != null) {
+      favorites = res;
+      notifyListeners();
+    }
+  }
+
+  Future<void> batchMarkViewed(List<String> keys) async {
+    if (keys.isEmpty) return;
+    if (isDesktopHost && _localStore != null) {
+      _localStore!.batchRecordViews(keys);
+      _loadLocalStoreIntoState();
+      _lanServer?.broadcastEvent('views_updated');
+      notifyListeners();
+      return;
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    for (final k in keys) {
+      final prev = views[k];
+      views[k] = (prev ?? const ViewRecord()).copyWith(
+        firstViewedAt: (prev?.firstViewedAt ?? 0) > 0 ? prev!.firstViewedAt : now,
+        lastViewedAt: now,
+        viewCount: (prev?.viewCount ?? 0) + 1,
+      );
+    }
+    notifyListeners();
+    try {
+      await _api?.batchRecordViews(keys);
+    } catch (_) {}
+  }
+
   // ---------- Write operations: delete, rename, sync ----------
   Future<void> deleteMediaOrDir(
     String pathOrRel, {
     bool permanent = false,
   }) async {
+    await batchDeleteMedia([pathOrRel], permanent: permanent);
+  }
+
+  Future<int> batchDeleteMedia(
+    List<String> paths, {
+    bool permanent = false,
+  }) async {
+    if (paths.isEmpty) return 0;
+    if (isDesktopHost && _lanServer != null) {
+      _suppressWatchUntil = DateTime.now().add(const Duration(seconds: 4));
+      final deleted = await _lanServer!.deletePathsLocal(
+        paths,
+        permanent: permanent,
+      );
+      return deleted;
+    }
     final client = _api;
     if (client == null) throw const ApiException(0, '未连接服务器');
-    await client.deletePath(pathOrRel, permanent: permanent);
+    final res = paths.length == 1
+        ? await client.deletePath(paths.first, permanent: permanent)
+        : await client.deletePaths(paths, permanent: permanent);
     await refreshAll(forceCatalog: true);
+    return (res['deleted'] as num?)?.toInt() ?? paths.length;
   }
 
   Future<String> renameFolder(String pathOrRel, String newName) async {
+    if (isDesktopHost && _lanServer != null) {
+      _suppressWatchUntil = DateTime.now().add(const Duration(seconds: 4));
+      final res = await _lanServer!.renameFolderLocal(pathOrRel, newName);
+      return (res['new_rel'] ?? '').toString();
+    }
     final client = _api;
     if (client == null) throw const ApiException(0, '未连接服务器');
     final res = await client.renameFolder(pathOrRel, newName);
@@ -768,11 +1163,39 @@ class AppState extends ChangeNotifier {
     return newRel;
   }
 
-  Future<int> syncCollectionDetails(CollectionNode node) async {
+  Future<(String title, List<Gallery3x3Item> items)> fetchGallery3x3(
+    String galleryHrefOrRel,
+  ) async {
+    if (isDesktopHost && _lanServer != null) {
+      final j = _lanServer!.parseGalleryLocal(galleryHrefOrRel);
+      final title = (j['title'] ?? '3×3 预览画廊').toString();
+      final items = (j['items'] as List?)
+              ?.whereType<Map>()
+              .map((e) => Gallery3x3Item.fromJson(Map<String, dynamic>.from(e)))
+              .toList() ??
+          const <Gallery3x3Item>[];
+      return (title, items);
+    }
     final client = _api;
     if (client == null) throw const ApiException(0, '未连接服务器');
+    return client.fetchGallery3x3(galleryHrefOrRel);
+  }
+
+  Future<int> syncCollectionDetails(CollectionNode node) async {
     final excludes = node.children.map((c) => c.name).toList();
-    final updated = await client.syncDirList(node.relPath, excludes: excludes);
+    final List<FileEntry> updated;
+    if (isDesktopHost && _lanServer != null) {
+      final j = _lanServer!.scanDirLocal(node.relPath, excludes: excludes);
+      final rawFiles = (j['files'] as List?) ?? const [];
+      updated = rawFiles
+          .whereType<List>()
+          .map((e) => FileEntry.fromTuple(node.relPath, e))
+          .toList();
+    } else {
+      final client = _api;
+      if (client == null) throw const ApiException(0, '未连接服务器');
+      updated = await client.syncDirList(node.relPath, excludes: excludes);
+    }
     node.files = updated;
     var vids = 0;
     var imgs = 0;
@@ -902,8 +1325,33 @@ class AppState extends ChangeNotifier {
     return pool.take(count).toList();
   }
 
+  /// Returns recently-paused videos with resume progress, newest first.
+  List<({FileEntry entry, ViewRecord record})> getContinueWatching({int limit = 12}) {
+    final out = <({FileEntry entry, ViewRecord record})>[];
+    final cat = catalog;
+    for (final kv in views.entries) {
+      if (!kv.value.hasResumeProgress || !isVideoName(kv.key)) continue;
+      final existing = cat?.fileIndex[kv.key];
+      // Skip deleted videos once catalog is loaded
+      if (cat != null && existing == null) continue;
+      final entry = existing ??
+          FileEntry(
+            nodeRel: parentRelPath(kv.key),
+            fileRel: baseName(kv.key),
+            name: baseName(kv.key),
+            size: 0,
+          );
+      out.add((entry: entry, record: kv.value));
+    }
+    out.sort((a, b) => b.record.progressUpdatedAt.compareTo(a.record.progressUpdatedAt));
+    return limit > 0 && out.length > limit ? out.sublist(0, limit) : out;
+  }
+
   @override
   void dispose() {
+    _stopDirWatcher();
+    _stopSse();
+    _localStore?.flushSync();
     _lanServer?.stop();
     _api?.dispose();
     super.dispose();

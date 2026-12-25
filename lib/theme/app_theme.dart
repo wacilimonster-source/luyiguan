@@ -20,15 +20,17 @@ class AppFonts {
 
 class AppColors {
   static const Color bg = Color(0xFF0D1017);
-  static const Color panel = Color(0xFF151A24);
-  static const Color card = Color(0xFF1A202D);
-  static const Color border = Color(0xFF283142);
-  static const Color text = Color(0xFFE8EDF7);
-  static const Color muted = Color(0xFF8E9BB5);
+  static const Color panel = Color(0xFF131822);
+  static const Color card = Color(0xFF181F2C);
+  static const Color cardHover = Color(0xFF1F2838);
+  static const Color border = Color(0xFF252E3F);
+  static const Color borderBright = Color(0xFF384660);
+  static const Color text = Color(0xFFEDF1F8);
+  static const Color muted = Color(0xFF8B98B2);
   static const Color accent = Color(0xFF5B8CFF);
   static const Color green = Color(0xFF2DD4BF);
   static const Color viewedBg = Color(0xFF062216);
-  static const Color viewedBorder = Color(0xFF2A4A3A);
+  static const Color viewedBorder = Color(0xFF234234);
   static const Color viewedText = Color(0xFF86EFAC);
   static const Color amber = Color(0xFFF59E0B);
   static const Color danger = Color(0xFFEF4444);
@@ -62,15 +64,16 @@ ThemeData buildAppTheme() {
         fontFamily: AppFonts.sans,
         fontFamilyFallback: AppFonts.fallback,
         color: AppColors.text,
-        fontSize: 18,
+        fontSize: 17,
         fontWeight: FontWeight.w600,
+        letterSpacing: -0.1,
       ),
     ),
     cardTheme: CardThemeData(
       color: AppColors.card,
       elevation: 0,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(14),
         side: const BorderSide(color: AppColors.border, width: 1),
       ),
       margin: EdgeInsets.zero,
@@ -90,13 +93,83 @@ ThemeData buildAppTheme() {
       unselectedItemColor: AppColors.muted,
       type: BottomNavigationBarType.fixed,
       elevation: 0,
+      selectedLabelStyle: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+      unselectedLabelStyle: TextStyle(fontSize: 11),
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: AppColors.card,
+      surfaceTintColor: Colors.transparent,
+      elevation: 8,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: AppColors.borderBright),
+      ),
+      textStyle: const TextStyle(
+        color: AppColors.text,
+        fontSize: 13.5,
+        fontFamily: AppFonts.sans,
+        fontFamilyFallback: AppFonts.fallback,
+      ),
+    ),
+    chipTheme: base.chipTheme.copyWith(
+      backgroundColor: AppColors.panel,
+      selectedColor: AppColors.accent.withValues(alpha: 0.2),
+      side: const BorderSide(color: AppColors.border),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+      labelStyle: const TextStyle(
+        color: AppColors.text,
+        fontSize: 12,
+        fontFamily: AppFonts.sans,
+        fontFamilyFallback: AppFonts.fallback,
+      ),
+      checkmarkColor: AppColors.accent,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 0),
+    ),
+    tooltipTheme: TooltipThemeData(
+      decoration: BoxDecoration(
+        color: AppColors.cardHover,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppColors.borderBright),
+      ),
+      textStyle: const TextStyle(
+        color: AppColors.text,
+        fontSize: 12,
+        fontFamily: AppFonts.sans,
+        fontFamilyFallback: AppFonts.fallback,
+      ),
+      waitDuration: const Duration(milliseconds: 450),
+    ),
+    scrollbarTheme: ScrollbarThemeData(
+      thumbColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.hovered) ||
+            states.contains(WidgetState.dragged)) {
+          return AppColors.muted.withValues(alpha: 0.55);
+        }
+        return AppColors.muted.withValues(alpha: 0.25);
+      }),
+      radius: const Radius.circular(999),
+      thickness: WidgetStateProperty.all(6),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: AppColors.text,
+        side: const BorderSide(color: AppColors.border),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      ),
     ),
     dialogTheme: DialogThemeData(
       backgroundColor: AppColors.panel,
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
-        side: const BorderSide(color: AppColors.border),
+        side: const BorderSide(color: AppColors.borderBright),
       ),
     ),
     bottomSheetTheme: const BottomSheetThemeData(
@@ -107,7 +180,7 @@ ThemeData buildAppTheme() {
       ),
     ),
     snackBarTheme: SnackBarThemeData(
-      backgroundColor: AppColors.card,
+      backgroundColor: AppColors.cardHover,
       contentTextStyle: const TextStyle(
         color: AppColors.text,
         fontFamily: AppFonts.sans,
@@ -115,7 +188,7 @@ ThemeData buildAppTheme() {
       ),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(10),
-        side: const BorderSide(color: AppColors.border),
+        side: const BorderSide(color: AppColors.borderBright),
       ),
       behavior: SnackBarBehavior.floating,
     ),

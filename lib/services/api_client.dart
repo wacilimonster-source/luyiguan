@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -57,6 +58,8 @@ class ApiClient {
       _uri('/api/media', {'path': relPath}).toString();
 
   String apkDownloadUrl() => _uri('/apk').toString();
+
+  Uri eventsUri() => _uri('/api/events');
 
   /// URL with query token for external players that cannot send custom headers.
   String externalMediaUrl(String relPath) => _uri('/api/media', {
@@ -118,6 +121,54 @@ class ApiClient {
       token: (j['token'] ?? '').toString(),
       serverId: sid,
       addedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
+  /// Races candidate hosts (e.g. from a multi-NIC PC QR code) to find the
+  /// first reachable LAN IP, then pairs against it.
+  static Future<ServerProfile> pairWithCandidates({
+    required List<String> hosts,
+    required int port,
+    required String pin,
+    String serverName = '我的电脑',
+    String deviceName = 'Android 手机',
+  }) async {
+    final clean = <String>[];
+    for (final h in hosts) {
+      final t = h.trim();
+      if (t.isNotEmpty && !clean.contains(t)) clean.add(t);
+    }
+    if (clean.isEmpty) {
+      throw const ApiException(0, '电脑 IP 地址不能为空');
+    }
+    if (clean.length == 1) {
+      return pair(
+        host: clean.first,
+        port: port,
+        pin: pin,
+        serverName: serverName,
+        deviceName: deviceName,
+      );
+    }
+    final winner = Completer<String?>();
+    var remaining = clean.length;
+    for (final h in clean) {
+      pingHost(h, port).then((_) {
+        if (!winner.isCompleted) winner.complete(h);
+      }).catchError((_) {
+        remaining--;
+        if (remaining == 0 && !winner.isCompleted) {
+          winner.complete(null);
+        }
+      });
+    }
+    final chosen = await winner.future ?? clean.first;
+    return pair(
+      host: chosen,
+      port: port,
+      pin: pin,
+      serverName: serverName,
+      deviceName: deviceName,
     );
   }
 
@@ -220,6 +271,18 @@ class ApiClient {
     );
   }
 
+  Future<void> batchRecordViews(List<String> relPaths) async {
+    if (relPaths.isEmpty) return;
+    final resp = await _client
+        .post(
+          _uri('/api/view'),
+          headers: {...authHeaders, 'Content-Type': 'application/json'},
+          body: jsonEncode({'paths': relPaths}),
+        )
+        .timeout(const Duration(seconds: 12));
+    if (resp.statusCode != 200) throw _errorFromResponse(resp);
+  }
+
   Future<ViewRecord?> reportProgress({
     required String relPath,
     required double positionSec,
@@ -295,6 +358,27 @@ class ApiClient {
     return const FavoritesState();
   }
 
+  Future<FavoritesState> batchUpdateFavorite({
+    required String action,
+    required String bucket,
+    required List<String> keys,
+  }) async {
+    final resp = await _client
+        .post(
+          _uri('/api/favorites'),
+          headers: {...authHeaders, 'Content-Type': 'application/json'},
+          body: jsonEncode({'action': action, 'bucket': bucket, 'keys': keys}),
+        )
+        .timeout(const Duration(seconds: 12));
+    if (resp.statusCode != 200) throw _errorFromResponse(resp);
+    final j = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+    final fav = j['favorites'];
+    if (fav is Map) {
+      return FavoritesState.fromJson(Map<String, dynamic>.from(fav));
+    }
+    return const FavoritesState();
+  }
+
   Future<List<FileEntry>> syncDirList(
     String nodeRel, {
     List<String> excludes = const [],
@@ -349,6 +433,21 @@ class ApiClient {
           body: jsonEncode({'path': pathOrRel, 'permanent': permanent}),
         )
         .timeout(const Duration(seconds: 30));
+    if (resp.statusCode != 200) throw _errorFromResponse(resp);
+    return jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> deletePaths(
+    List<String> paths, {
+    bool permanent = false,
+  }) async {
+    final resp = await _client
+        .post(
+          _uri('/api/delete'),
+          headers: {...authHeaders, 'Content-Type': 'application/json'},
+          body: jsonEncode({'paths': paths, 'permanent': permanent}),
+        )
+        .timeout(const Duration(seconds: 60));
     if (resp.statusCode != 200) throw _errorFromResponse(resp);
     return jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
   }

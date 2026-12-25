@@ -14,8 +14,13 @@ import 'video_player_screen.dart';
 enum _HistoryFilter { all, videos, images, week, month }
 
 class HistoryTab extends StatefulWidget {
+  final bool desktopMode;
   final ValueChanged<String>? onOpenCollection;
-  const HistoryTab({super.key, this.onOpenCollection});
+  const HistoryTab({
+    super.key,
+    this.desktopMode = false,
+    this.onOpenCollection,
+  });
 
   @override
   State<HistoryTab> createState() => _HistoryTabState();
@@ -51,17 +56,24 @@ class _HistoryTabState extends State<HistoryTab> {
     final state = context.watch<AppState>();
     _ensureRoam(state);
 
-    // Continue watching (videos with progress > 5s and < 95%)
+    final cat = state.catalog;
+    bool existsInLibrary(String key) =>
+        cat == null || cat.fileIndex.containsKey(key);
+
+    // Continue watching (videos with progress > 5s and < 95%, present in active library)
     final continueItems = state.views.entries
-        .where((e) => e.value.hasResumeProgress && isVideoName(e.key))
+        .where((e) =>
+            e.value.hasResumeProgress &&
+            isVideoName(e.key) &&
+            existsInLibrary(e.key))
         .toList()
       ..sort((a, b) => b.value.progressUpdatedAt.compareTo(a.value.progressUpdatedAt));
 
-    // Watch history
+    // Watch history (filtered to active library so switching media roots stays clean)
     final now = DateTime.now().millisecondsSinceEpoch;
     final historyItems = state.views.entries.where((e) {
       final rec = e.value;
-      if (!rec.hasViewed) return false;
+      if (!rec.hasViewed || !existsInLibrary(e.key)) return false;
       switch (_filter) {
         case _HistoryFilter.all:
           return true;
@@ -78,16 +90,18 @@ class _HistoryTabState extends State<HistoryTab> {
       ..sort((a, b) => b.value.lastViewedAt.compareTo(a.value.lastViewedAt));
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('观看记录 & 发现'),
-        actions: [
-          IconButton(
-            tooltip: '刷新记录',
-            icon: const Icon(Icons.refresh_rounded),
-            onPressed: () => state.refreshViewsAndFavorites(),
-          ),
-        ],
-      ),
+      appBar: widget.desktopMode
+          ? null
+          : AppBar(
+              title: const Text('观看记录 & 发现'),
+              actions: [
+                IconButton(
+                  tooltip: '刷新记录',
+                  icon: const Icon(Icons.refresh_rounded),
+                  onPressed: () => state.refreshViewsAndFavorites(),
+                ),
+              ],
+            ),
       body: RefreshIndicator(
         onRefresh: () => state.refreshViewsAndFavorites(),
         child: ListView(

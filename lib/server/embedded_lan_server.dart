@@ -11,6 +11,91 @@ import 'local_media_store.dart';
 import 'local_thumb_service.dart';
 import 'win_recycle_bin.dart';
 
+/// Scores a network interface & IPv4 address for LAN pairing suitability.
+/// Physical Wi-Fi / Ethernet RFC1918 addresses score highest; virtual adapters
+/// (WSL, Hyper-V, VMware, VirtualBox, Clash/Mihomo TUN, Tailscale, ZeroTier)
+/// and benchmark/CGNAT ranges are deprioritized so QR codes pick the real LAN.
+int scoreLanInterface(String ifaceName, String ip) {
+  var score = 0;
+  final name = ifaceName.toLowerCase();
+
+  // Virtual / VPN / tunnel adapter keywords
+  const virtualKeywords = [
+    'vethernet',
+    'wsl',
+    'vmware',
+    'virtualbox',
+    'vbox',
+    'hyper-v',
+    'docker',
+    'clash',
+    'mihomo',
+    'meta',
+    'wintun',
+    'wireguard',
+    'tailscale',
+    'zerotier',
+    'openvpn',
+    'nordlynx',
+    'hamachi',
+    'radmin',
+    'loopback',
+    'teredo',
+    'isatap',
+    'utun',
+    'tun',
+    'tap',
+    'virtual',
+  ];
+  for (final kw in virtualKeywords) {
+    if (name.contains(kw)) {
+      score -= 1000;
+      break;
+    }
+  }
+
+  // Physical adapter keywords
+  const physicalKeywords = [
+    'wi-fi',
+    'wifi',
+    'wlan',
+    'wireless',
+    'ethernet',
+    '以太网',
+    '无线',
+    '本地连接',
+  ];
+  for (final kw in physicalKeywords) {
+    if (name.contains(kw)) {
+      score += 120;
+      break;
+    }
+  }
+
+  // IPv4 range preference
+  if (ip.startsWith('192.168.')) {
+    score += 300;
+  } else if (ip.startsWith('10.')) {
+    score += 200;
+  } else if (ip.startsWith('198.18.') || ip.startsWith('198.19.')) {
+    // Fake-IP benchmark range used by Clash / proxy TUNs
+    score -= 900;
+  } else {
+    final parts = ip.split('.');
+    if (parts.length == 4) {
+      final a = int.tryParse(parts[0]) ?? 0;
+      final b = int.tryParse(parts[1]) ?? 0;
+      if (a == 172 && b >= 16 && b <= 31) {
+        score += 150;
+      } else if (a == 100 && b >= 64 && b <= 127) {
+        // CGNAT range used by Tailscale / carrier NAT
+        score -= 400;
+      }
+    }
+  }
+  return score;
+}
+
 /// Embedded pure-Dart HTTP (0.0.0.0:8765) + UDP auto-discovery (8766) server
 /// inside the Windows Flutter desktop EXE. 100% protocol-compatible with AV Pocket Android APK.
 class EmbeddedLanServer {
@@ -18,7 +103,8 @@ class EmbeddedLanServer {
   static const int defaultUdpPort = 8766;
   static const List<String> features = [
     'delete', 'media', 'list', 'delete_dir', 'views', 'rename',
-    'catalog', 'progress', 'favorites', 'imgthumb', 'gallery', 'pair', 'app_version',
+    'catalog', 'progress', 'favorites', 'imgthumb', 'gallery', 'pair',
+    'app_version', 'events', 'batch',
   ];
 
   final String mediaRoot;
@@ -31,6 +117,8 @@ class EmbeddedLanServer {
   HttpServer? _http;
   RawDatagramSocket? _udp;
   bool _running = false;
+  final Set<HttpResponse> _sseClients = {};
+  Timer? _sseKeepAliveTimer;
 
   Map<String, dynamic>? _catalogRaw;
   List<int> _catalogBytes = const [];
@@ -48,12 +136,37 @@ class EmbeddedLanServer {
 
   bool get isRunning => _running;
 
-  void updateCatalog(Map<String, dynamic> raw) {
+  void updateCatalog(Map<String, dynamic> raw, {bool broadcast = false}) {
+    final prevEtag = _catalogEtag;
     _catalogRaw = raw;
     _catalogBytes = utf8.encode(jsonEncode(raw));
     _catalogGz = gzip.encode(_catalogBytes);
     final hash = sha1.convert(_catalogBytes).toString().substring(0, 16);
     _catalogEtag = '"cat-$hash"';
+    if (broadcast && _catalogEtag != prevEtag) {
+      broadcastEvent('catalog_updated', {'etag': _catalogEtag});
+    }
+  }
+
+  /// Pushes a lightweight Server-Sent Event to all connected LAN clients.
+  void broadcastEvent(String type, [Map<String, dynamic>? data]) {
+    if (_sseClients.isEmpty) return;
+    final payload = jsonEncode({'type': type, ...?data});
+    final chunk = utf8.encode('event: $type\ndata: $payload\n\n');
+    final dead = <HttpResponse>[];
+    for (final client in List<HttpResponse>.from(_sseClients)) {
+      try {
+        client.add(chunk);
+      } catch (_) {
+        dead.add(client);
+      }
+    }
+    for (final d in dead) {
+      _sseClients.remove(d);
+      try {
+        d.close();
+      } catch (_) {}
+    }
   }
 
   Map<String, dynamic>? get catalogRaw => _catalogRaw;
@@ -78,11 +191,35 @@ class EmbeddedLanServer {
     } catch (_) {
       // UDP port busy should not prevent HTTP LAN server from running.
     }
+    _sseKeepAliveTimer?.cancel();
+    _sseKeepAliveTimer = Timer.periodic(const Duration(seconds: 25), (_) {
+      if (_sseClients.isEmpty) return;
+      final ping = utf8.encode(': ping\n\n');
+      final dead = <HttpResponse>[];
+      for (final c in List<HttpResponse>.from(_sseClients)) {
+        try {
+          c.add(ping);
+        } catch (_) {
+          dead.add(c);
+        }
+      }
+      for (final d in dead) {
+        _sseClients.remove(d);
+      }
+    });
     _running = true;
   }
 
   Future<void> stop() async {
     _running = false;
+    _sseKeepAliveTimer?.cancel();
+    _sseKeepAliveTimer = null;
+    for (final c in List<HttpResponse>.from(_sseClients)) {
+      try {
+        await c.close();
+      } catch (_) {}
+    }
+    _sseClients.clear();
     try {
       await _http?.close(force: true);
     } catch (_) {}
@@ -94,7 +231,7 @@ class EmbeddedLanServer {
   }
 
   static Future<List<String>> getLanIps() async {
-    final ips = <String>[];
+    final candidates = <({String ip, int score})>[];
     final seen = <String>{};
     try {
       final ifaces = await NetworkInterface.list(
@@ -105,11 +242,15 @@ class EmbeddedLanServer {
         for (final addr in iface.addresses) {
           final ip = addr.address;
           if (!ip.startsWith('127.') && !ip.startsWith('169.254.') && ip != '0.0.0.0') {
-            if (seen.add(ip)) ips.add(ip);
+            if (seen.add(ip)) {
+              candidates.add((ip: ip, score: scoreLanInterface(iface.name, ip)));
+            }
           }
         }
       }
     } catch (_) {}
+    candidates.sort((a, b) => b.score.compareTo(a.score));
+    final ips = candidates.map((e) => e.ip).toList();
     if (ips.isEmpty) ips.add('127.0.0.1');
     return ips;
   }
@@ -497,6 +638,25 @@ class EmbeddedLanServer {
         return await _sendJson(req, getAppVersionInfo());
       }
 
+      if (path == '/api/events') {
+        final res = req.response;
+        res.statusCode = 200;
+        res.bufferOutput = false;
+        res.headers.set('Content-Type', 'text/event-stream; charset=utf-8');
+        res.headers.set('Cache-Control', 'no-cache');
+        res.headers.set('Connection', 'keep-alive');
+        _cors(res);
+        _sseClients.add(res);
+        try {
+          res.add(utf8.encode('event: connected\ndata: {"ok":true}\n\n'));
+        } catch (_) {
+          _sseClients.remove(res);
+          return;
+        }
+        res.done.whenComplete(() => _sseClients.remove(res));
+        return;
+      }
+
       if (path == '/api/catalog') {
         if (_catalogBytes.isEmpty) {
           final raw = await LocalLibraryScanner.scanToRawJson(mediaRoot);
@@ -544,10 +704,23 @@ class EmbeddedLanServer {
 
       if (path == '/api/view' && req.method == 'POST') {
         final body = await _readJsonBody(req);
+        final rawPaths = body['paths'];
+        if (rawPaths is List) {
+          final rels = <String>[];
+          for (final item in rawPaths) {
+            final abs = _safeResolve(item.toString());
+            if (!_isProtected(abs)) rels.add(_relFromAbs(abs));
+          }
+          final count = store.batchRecordViews(rels);
+          onDataChanged?.call();
+          broadcastEvent('views_updated');
+          return await _sendJson(req, {'ok': true, 'count': count});
+        }
         final abs = _safeResolve((body['path'] ?? '').toString());
         if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径'}, status: 403);
         final rec = store.recordView(_relFromAbs(abs));
         onDataChanged?.call();
+        broadcastEvent('views_updated');
         return await _sendJson(req, {
           'ok': true,
           'view_key': rec['key'],
@@ -570,6 +743,7 @@ class EmbeddedLanServer {
           markViewed: body['mark_viewed'] == true,
         );
         onDataChanged?.call();
+        broadcastEvent('views_updated');
         return await _sendJson(req, {'ok': true, 'view_key': rec['key'], 'record': rec});
       }
 
@@ -579,18 +753,33 @@ class EmbeddedLanServer {
         final clearOnly = body['clear_progress_only'] == true;
         final removed = store.deleteViewEntry(key, clearProgressOnly: clearOnly);
         onDataChanged?.call();
+        broadcastEvent('views_updated');
         return await _sendJson(req, {'ok': true, 'removed': removed});
       }
 
       if (path == '/api/favorites') {
         if (req.method == 'POST') {
           final body = await _readJsonBody(req);
+          final action = (body['action'] ?? 'toggle').toString();
+          final bucket = (body['bucket'] ?? 'files').toString();
+          final rawKeys = body['keys'];
+          if (rawKeys is List) {
+            final favs = store.batchUpdateFavorite(
+              action,
+              bucket,
+              rawKeys.map((e) => e.toString()).toList(),
+            );
+            onDataChanged?.call();
+            broadcastEvent('favorites_updated');
+            return await _sendJson(req, {'ok': true, 'favorites': favs});
+          }
           final res = store.updateFavorite(
-            (body['action'] ?? 'toggle').toString(),
-            (body['bucket'] ?? 'files').toString(),
+            action,
+            bucket,
             (body['key'] ?? '').toString(),
           );
           onDataChanged?.call();
+          broadcastEvent('favorites_updated');
           return await _sendJson(req, {'ok': true, 'active': res.active, 'favorites': res.favorites});
         }
         return await _sendJson(req, {'ok': true, 'favorites': store.getAllFavorites()});
@@ -635,89 +824,161 @@ class EmbeddedLanServer {
 
       if (path == '/api/gallery') {
         final href = q['href'] ?? q['path'] ?? '';
-        final rel = decodeHrefToRelPath(href);
-        final abs = _safeResolve(rel);
-        if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径'}, status: 403);
-        final f = File(abs);
-        if (!await f.exists()) return await _sendJson(req, {'ok': false, 'error': '画廊文件不存在'}, status: 404);
-        return await _sendJson(req, _parseGalleryHtml(f));
+        final parsed = parseGalleryLocal(href);
+        return await _sendJson(req, parsed);
       }
 
       if (path == '/api/list') {
-        final abs = _safeResolve(q['path'] ?? '');
-        if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径'}, status: 403);
-        final dir = Directory(abs);
-        if (!await dir.exists()) return await _sendJson(req, {'ok': false, 'error': '目录不存在'}, status: 404);
-        final excludes = (req.uri.queryParametersAll['exclude'] ?? const [])
-            .map((e) => e.toLowerCase())
-            .toSet()
-          ..add('_预览图集');
-        return await _sendJson(req, _scanSingleDir(dir, excludes));
+        final excludes = req.uri.queryParametersAll['exclude'] ?? const [];
+        return await _sendJson(req, scanDirLocal(q['path'] ?? '', excludes: excludes));
       }
 
       if (path == '/api/delete' && req.method == 'POST') {
         final body = await _readJsonBody(req);
-        final abs = _safeResolve((body['path'] ?? '').toString());
         final permanent = body['permanent'] == true;
-        if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径禁止删除'}, status: 403);
-        final rel = _relFromAbs(abs);
-        final isDir = FileSystemEntity.isDirectorySync(abs);
-        if (isDir) {
-          if (permanent) {
-            await Directory(abs).delete(recursive: true);
-          } else {
-            await WinRecycleBin.moveToRecycleBin(abs);
-          }
-        } else {
-          final f = File(abs);
-          if (!await f.exists()) return await _sendJson(req, {'ok': false, 'error': '文件不存在'}, status: 404);
-          if (permanent) {
-            await f.delete();
-          } else {
-            await WinRecycleBin.moveToRecycleBin(abs);
-          }
+        final rawPaths = body['paths'];
+        if (rawPaths is List) {
+          final targets = rawPaths.map((e) => e.toString()).toList();
+          final deleted = await deletePathsLocal(targets, permanent: permanent);
+          return await _sendJson(req, {
+            'ok': true,
+            'deleted': deleted,
+            'requested': targets.length,
+            'permanent': permanent,
+            'synced': true,
+          });
         }
-        store.removeForPath(rel);
-        final raw = await LocalLibraryScanner.scanToRawJson(mediaRoot);
-        updateCatalog(raw);
-        await LocalLibraryScanner.saveCache(store.catalogCachePath, raw);
-        onDataChanged?.call();
+        final single = (body['path'] ?? '').toString();
+        final abs = _safeResolve(single);
+        if (_isProtected(abs)) {
+          return await _sendJson(req, {'ok': false, 'error': '受保护路径禁止删除'}, status: 403);
+        }
+        if (!FileSystemEntity.isDirectorySync(abs) && !await File(abs).exists()) {
+          return await _sendJson(req, {'ok': false, 'error': '文件不存在'}, status: 404);
+        }
+        await deletePathsLocal([single], permanent: permanent);
         return await _sendJson(req, {'ok': true, 'path': abs, 'permanent': permanent, 'synced': true});
       }
 
       if (path == '/api/rename' && req.method == 'POST') {
         final body = await _readJsonBody(req);
-        final abs = _safeResolve((body['path'] ?? '').toString());
+        final pathArg = (body['path'] ?? '').toString();
         final newName = (body['new_name'] ?? '').toString().trim();
-        if (_isProtected(abs)) return await _sendJson(req, {'ok': false, 'error': '受保护路径禁止重命名'}, status: 403);
+        final abs = _safeResolve(pathArg);
+        if (_isProtected(abs)) {
+          return await _sendJson(req, {'ok': false, 'error': '受保护路径禁止重命名'}, status: 403);
+        }
         if (newName.isEmpty || RegExp(r'[<>:"/\\|?*\x00-\x1f]').hasMatch(newName)) {
           return await _sendJson(req, {'ok': false, 'error': '文件夹名称不合法'}, status: 400);
         }
-        final dir = Directory(abs);
-        if (!await dir.exists()) return await _sendJson(req, {'ok': false, 'error': '文件夹不存在'}, status: 404);
-        final parent = dir.parent.path;
-        final newAbs = '$parent${Platform.pathSeparator}$newName';
-        final oldRel = _relFromAbs(abs);
-        final newRel = _relFromAbs(newAbs);
-        await dir.rename(newAbs);
-        store.renameForPath(oldRel, newRel);
-        final raw = await LocalLibraryScanner.scanToRawJson(mediaRoot);
-        updateCatalog(raw);
-        await LocalLibraryScanner.saveCache(store.catalogCachePath, raw);
-        onDataChanged?.call();
-        return await _sendJson(req, {
-          'ok': true,
-          'old_rel': oldRel,
-          'new_rel': newRel,
-          'new_path': newAbs,
-          'name': newName,
-        });
+        if (!await Directory(abs).exists()) {
+          return await _sendJson(req, {'ok': false, 'error': '文件夹不存在'}, status: 404);
+        }
+        final res = await renameFolderLocal(pathArg, newName);
+        return await _sendJson(req, {'ok': true, ...res});
       }
 
       return await _sendJson(req, {'ok': false, 'error': 'not found'}, status: 404);
     } catch (e) {
       return await _sendJson(req, {'ok': false, 'error': e.toString()}, status: 400);
     }
+  }
+
+  // ---------- Direct local host operations (work even when LAN server is stopped) ----------
+
+  Future<int> deletePathsLocal(
+    List<String> paths, {
+    bool permanent = false,
+  }) async {
+    var deleted = 0;
+    for (final rawPath in paths) {
+      final abs = _safeResolve(rawPath);
+      if (_isProtected(abs)) {
+        throw const FormatException('受保护路径禁止删除');
+      }
+      final rel = _relFromAbs(abs);
+      final isDir = FileSystemEntity.isDirectorySync(abs);
+      if (isDir) {
+        if (permanent) {
+          await Directory(abs).delete(recursive: true);
+        } else {
+          await WinRecycleBin.moveToRecycleBin(abs);
+        }
+        store.removeForPath(rel);
+        deleted++;
+      } else {
+        final f = File(abs);
+        if (!await f.exists()) continue;
+        if (permanent) {
+          await f.delete();
+        } else {
+          await WinRecycleBin.moveToRecycleBin(abs);
+        }
+        store.removeForPath(rel);
+        deleted++;
+      }
+    }
+    if (deleted > 0) {
+      final raw = await LocalLibraryScanner.scanToRawJson(mediaRoot);
+      updateCatalog(raw, broadcast: true);
+      await LocalLibraryScanner.saveCache(store.catalogCachePath, raw);
+      onDataChanged?.call();
+    }
+    return deleted;
+  }
+
+  Future<Map<String, dynamic>> renameFolderLocal(
+    String pathOrRel,
+    String newName,
+  ) async {
+    final abs = _safeResolve(pathOrRel);
+    final trimmed = newName.trim();
+    if (_isProtected(abs)) {
+      throw const FormatException('受保护路径禁止重命名');
+    }
+    if (trimmed.isEmpty || RegExp(r'[<>:"/\\|?*\x00-\x1f]').hasMatch(trimmed)) {
+      throw const FormatException('文件夹名称不合法');
+    }
+    final dir = Directory(abs);
+    if (!await dir.exists()) {
+      throw const FormatException('文件夹不存在');
+    }
+    final newAbs = '${dir.parent.path}${Platform.pathSeparator}$trimmed';
+    final oldRel = _relFromAbs(abs);
+    final newRel = _relFromAbs(newAbs);
+    await dir.rename(newAbs);
+    store.renameForPath(oldRel, newRel);
+    final raw = await LocalLibraryScanner.scanToRawJson(mediaRoot);
+    updateCatalog(raw, broadcast: true);
+    await LocalLibraryScanner.saveCache(store.catalogCachePath, raw);
+    onDataChanged?.call();
+    return {
+      'old_rel': oldRel,
+      'new_rel': newRel,
+      'new_path': newAbs,
+      'name': trimmed,
+    };
+  }
+
+  Map<String, dynamic> scanDirLocal(
+    String relPath, {
+    List<String> excludes = const [],
+  }) {
+    final abs = _safeResolve(relPath);
+    if (_isProtected(abs)) throw const FormatException('受保护路径');
+    final dir = Directory(abs);
+    if (!dir.existsSync()) throw const FormatException('目录不存在');
+    final exSet = excludes.map((e) => e.toLowerCase()).toSet()..add('_预览图集');
+    return _scanSingleDir(dir, exSet);
+  }
+
+  Map<String, dynamic> parseGalleryLocal(String hrefOrRel) {
+    final rel = decodeHrefToRelPath(hrefOrRel);
+    final abs = _safeResolve(rel);
+    if (_isProtected(abs)) throw const FormatException('受保护路径');
+    final f = File(abs);
+    if (!f.existsSync()) throw const FormatException('画廊文件不存在');
+    return _parseGalleryHtml(f);
   }
 
   Map<String, dynamic> _parseGalleryHtml(File file) {

@@ -130,7 +130,7 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
                 borderRadius: BorderRadius.circular(12),
               ),
               child: const Text(
-                '请将 PC 端「手机配对」页面的二维码置于框内',
+                '请将电脑端「手机互联」页面的二维码置于框内',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Colors.white, fontSize: 13),
               ),

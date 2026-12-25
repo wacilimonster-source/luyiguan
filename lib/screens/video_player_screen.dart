@@ -211,6 +211,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   // Error message
   String? _errorMsg;
+  Timer? _errorDelayTimer;
 
   FileEntry? get _current =>
       (_queue.isNotEmpty && _index >= 0 && _index < _queue.length)
@@ -221,6 +222,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   void initState() {
     super.initState();
     _appState = context.read<AppState>();
+    _desktopVolume = _appState.desktopVolume;
+    _fitMode = _FitMode.values[_appState.playerFitModeIndex.clamp(0, _FitMode.values.length - 1)];
+    if (Platform.isWindows) {
+      _appState.registerPlaybackControls(
+        onToggle: _togglePlaybackFromTray,
+        onStop: _stopPlaybackFromTray,
+      );
+    }
+    if (Platform.isAndroid) {
+      SystemChannel.setAudioBecomingNoisyHandler(_onAudioBecomingNoisy);
+    }
     WidgetsBinding.instance.addObserver(this);
     _queue = List<FileEntry>.from(widget.queue);
     _index = widget.initialIndex.clamp(0, math.max(0, _queue.length - 1));
@@ -278,6 +290,32 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _focusNode.requestFocus();
       _openCurrent();
     }
+  }
+
+  void _togglePlaybackFromTray() {
+    if (!_playerReady || _leaving) return;
+    try {
+      _player.playOrPause();
+    } catch (_) {}
+  }
+
+  void _stopPlaybackFromTray() {
+    if (!_playerReady) return;
+    try {
+      unawaited(_player.stop());
+    } catch (_) {}
+  }
+
+  void _onAudioBecomingNoisy() {
+    if (!mounted || !_playerReady || _leaving || !_playing) return;
+    unawaited(_player.pause());
+    setState(() {
+      _controlsVisible = true;
+      _hudIcon = Icons.headset_off_rounded;
+      _hudText = '耳机已断开 · 已暂停';
+      _hudProgress = null;
+    });
+    _scheduleHideHud(ms: 1800);
   }
 
   void _createPlayerInstance() {
@@ -363,6 +401,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         if (!mounted) return;
         final wasPlaying = _playing;
         setState(() => _playing = v);
+        if (Platform.isWindows) {
+          _appState.setPlaybackStatus(title: _current?.name, playing: v);
+        }
         if (wasPlaying && !v && _position.inSeconds >= 3 && !_leaving) {
           _syncProgressNow();
         }
@@ -378,12 +419,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _subs.add(
       _player.stream.position.listen((pos) {
         if (!mounted) return;
+        if (pos.inMilliseconds >= 200) {
+          _errorDelayTimer?.cancel();
+        }
         setState(() {
           _position = pos;
           if (!_seekingBySlider) {
             _sliderValueSec = pos.inMilliseconds / 1000.0;
           }
-          if (_errorMsg != null && pos.inMilliseconds >= 300) {
+          if (_errorMsg != null && pos.inMilliseconds >= 200) {
             _errorMsg = null;
           }
         });
@@ -515,9 +559,21 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _subs.add(
       _player.stream.error.listen((err) {
         if (!mounted || err.isEmpty) return;
-        setState(() {
-          _errorMsg = err;
-          _buffering = false;
+        // Ignore benign mpv option / hwdec-fallback probe messages that do not
+        // prevent playback (otherwise they flash an error card on startup).
+        if (err.contains('AVOption') ||
+            err.contains('Error setting option') ||
+            err.contains('Unsupported or unknown profile') ||
+            err.contains('osc')) {
+          return;
+        }
+        _errorDelayTimer?.cancel();
+        _errorDelayTimer = Timer(const Duration(milliseconds: 500), () {
+          if (!mounted || _position.inMilliseconds >= 200) return;
+          setState(() {
+            _errorMsg = err;
+            _buffering = false;
+          });
         });
       }),
     );
@@ -587,6 +643,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     final state = context.read<AppState>();
     final api = state.api;
     if (cur == null || api == null) return;
+    if (Platform.isWindows) {
+      _appState.setPlaybackStatus(title: cur.name, playing: _playing);
+    }
 
     final seq = ++_openSeq;
     final keepRate = _playbackRate;
@@ -627,6 +686,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     if (state.isDesktopHost) {
       final absPath = state.resolveLocalPath(cur.viewKey);
       await _player.open(Media(absPath), play: true);
+      await _player.setVolume(_muted ? 0 : _desktopVolume);
     } else {
       final url = api.fullMediaUrl(cur.viewKey);
       await _player.open(Media(url, httpHeaders: api.authHeaders), play: true);
@@ -749,6 +809,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _progressSyncTimer?.cancel();
     _hudHideTimer?.cancel();
     _resumeToastTimer?.cancel();
+    _errorDelayTimer?.cancel();
     if (_playerReady) {
       try {
         await _player.pause();
@@ -777,10 +838,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    if (Platform.isAndroid) {
+      SystemChannel.setAudioBecomingNoisyHandler(null);
+    }
     _hideControlsTimer?.cancel();
     _progressSyncTimer?.cancel();
     _hudHideTimer?.cancel();
     _resumeToastTimer?.cancel();
+    _errorDelayTimer?.cancel();
     // Fire-and-forget final progress report. Defer it to a microtask: desktop
     // reporting updates AppState synchronously, and notifying listeners while
     // this route is being unmounted triggers "widget tree was locked".
@@ -814,6 +879,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     }
     if (!_platformChromeRestored) {
       unawaited(_restorePlatformChrome(waitForPortrait: false));
+    }
+    if (Platform.isWindows) {
+      final appStateForPlayback = _appState;
+      Future<void>.microtask(() {
+        appStateForPlayback.unregisterPlaybackControls();
+        appStateForPlayback.setPlaybackStatus(title: null, playing: false);
+      });
     }
     super.dispose();
   }
@@ -916,6 +988,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     } else if (key == LogicalKeyboardKey.delete) {
       if (!_appState.readOnlyMode) _deleteCurrentVideo();
       return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.question ||
+        (shift && key == LogicalKeyboardKey.slash)) {
+      _showShortcutsDialog();
+      return KeyEventResult.handled;
     } else if (key == LogicalKeyboardKey.escape) {
       if (_desktopFullscreen) {
         _toggleDesktopFullscreen();
@@ -930,6 +1006,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   void _adjustDesktopVolume(double delta) {
     _muted = false;
     _desktopVolume = (_desktopVolume + delta).clamp(0, 100);
+    _appState.setDesktopVolume(_desktopVolume);
     _player.setVolume(_desktopVolume);
     setState(() {
       _hudIcon = _desktopVolume <= 0
@@ -1161,6 +1238,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _zoomOffset = Offset.zero;
       _fitMode = _FitMode.values[(_fitMode.index + 1) % _FitMode.values.length];
     });
+    _appState.setPlayerFitModeIndex(_fitMode.index);
     final label = switch (_fitMode) {
       _FitMode.contain => '画面：适应',
       _FitMode.cover => '画面：铺满',
@@ -1217,6 +1295,167 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       setState(() => _playbackRate = chosen);
       await _player.setRate(chosen);
     }
+  }
+
+  Future<void> _pickTracks() async {
+    final tracks = _player.state.tracks;
+    final active = _player.state.track;
+    final audioList = tracks.audio
+        .where((t) => t.id != 'auto' && t.id != 'no')
+        .toList();
+    final subList = tracks.subtitle
+        .where((t) => t.id != 'auto' && t.id != 'no')
+        .toList();
+
+    String trackLabel(String id, String? title, String? lang, String fallback) {
+      final parts = <String>[];
+      if (title != null && title.trim().isNotEmpty) parts.add(title.trim());
+      if (lang != null && lang.trim().isNotEmpty) parts.add(lang.trim().toUpperCase());
+      if (parts.isEmpty) return '$fallback #$id';
+      return parts.join(' · ');
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '音轨与字幕',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                '音轨',
+                style: TextStyle(
+                  color: AppColors.muted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 6),
+              if (audioList.isEmpty)
+                const Text(
+                  '仅检测到默认音轨',
+                  style: TextStyle(color: AppColors.muted, fontSize: 12.5),
+                )
+              else
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final a in audioList)
+                      ChoiceChip(
+                        label: Text(trackLabel(a.id, a.title, a.language, '音轨')),
+                        selected: active.audio.id == a.id,
+                        onSelected: (_) {
+                          _player.setAudioTrack(a);
+                          Navigator.of(ctx).pop();
+                        },
+                      ),
+                  ],
+                ),
+              const SizedBox(height: 16),
+              const Text(
+                '字幕',
+                style: TextStyle(
+                  color: AppColors.muted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 6),
+              if (subList.isEmpty)
+                const Text(
+                  '未检测到内封字幕轨',
+                  style: TextStyle(color: AppColors.muted, fontSize: 12.5),
+                )
+              else
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    ChoiceChip(
+                      label: const Text('关闭字幕'),
+                      selected: active.subtitle.id == 'no',
+                      onSelected: (_) {
+                        _player.setSubtitleTrack(SubtitleTrack.no());
+                        Navigator.of(ctx).pop();
+                      },
+                    ),
+                    for (final s in subList)
+                      ChoiceChip(
+                        label: Text(trackLabel(s.id, s.title, s.language, '字幕')),
+                        selected: active.subtitle.id == s.id,
+                        onSelected: (_) {
+                          _player.setSubtitleTrack(s);
+                          Navigator.of(ctx).pop();
+                        },
+                      ),
+                  ],
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showShortcutsDialog() {
+    const rows = [
+      ('Space', '播放 / 暂停'),
+      ('← / →', '快退 / 快进（Shift 加大至 30s）'),
+      ('↑ / ↓ / 滚轮', '调节音量'),
+      ('M', '静音切换'),
+      ('[ / ]', '降低 / 提高播放倍速'),
+      ('F', '全屏切换'),
+      ('N / P', '下一集 / 上一集'),
+      ('Delete', '删除当前视频'),
+      ('Esc', '退出全屏 / 返回'),
+    ];
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('播放器快捷键'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final r in rows)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 112,
+                      child: Text(
+                        r.$1,
+                        style: const TextStyle(
+                          color: AppColors.accent,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: Text(r.$2, style: const TextStyle(fontSize: 12.5)),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _showStreamInfo() async {
@@ -1438,6 +1677,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                 }
               },
               child: MouseRegion(
+                cursor: (Platform.isWindows && !_controlsVisible && _playing)
+                    ? SystemMouseCursors.none
+                    : SystemMouseCursors.basic,
                 onHover: (_) {
                   if (Platform.isWindows && !_controlsVisible) {
                     setState(() => _controlsVisible = true);
@@ -1626,8 +1868,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                         ),
                       ),
 
-                    // 7. Lock button (always accessible when controls shown or locked)
-                    if (_controlsVisible || _locked)
+                    // 7. Touch lock button (mobile only; desktop mouse never needs touch lock)
+                    if (!Platform.isWindows && (_controlsVisible || _locked))
                       Positioned(
                         left: 14,
                         top: size.height / 2 - 22,
@@ -1756,8 +1998,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                     ),
                                     onSelected: (v) {
                                       switch (v) {
+                                        case 'tracks':
+                                          _pickTracks();
+                                          break;
                                         case 'info':
                                           _showStreamInfo();
+                                          break;
+                                        case 'shortcuts':
+                                          _showShortcutsDialog();
                                           break;
                                         case 'ext':
                                           _openExternalPlayer();
@@ -1778,9 +2026,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                     },
                                     itemBuilder: (_) => [
                                       const PopupMenuItem(
+                                        value: 'tracks',
+                                        child: Text('音轨与字幕'),
+                                      ),
+                                      const PopupMenuItem(
                                         value: 'info',
                                         child: Text('查看实时流信息'),
                                       ),
+                                      if (Platform.isWindows)
+                                        const PopupMenuItem(
+                                          value: 'shortcuts',
+                                          child: Text('快捷键说明 (?)'),
+                                        ),
                                       const PopupMenuItem(
                                         value: 'ext',
                                         child: Text('用外部播放器打开'),

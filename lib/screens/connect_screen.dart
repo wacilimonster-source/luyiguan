@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../models/server_profile.dart';
 import '../services/api_client.dart';
+import '../services/system_channel.dart';
 import '../services/udp_discovery_service.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
@@ -57,6 +58,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
   Future<void> _pairWith({
     required String host,
+    List<String> candidateHosts = const [],
     required int port,
     required String pin,
     String serverName = '我的电脑',
@@ -67,11 +69,14 @@ class _ConnectScreenState extends State<ConnectScreen> {
       _errorMsg = null;
     });
     try {
-      final profile = await ApiClient.pair(
-        host: host.trim(),
+      final deviceName = await SystemChannel.getDeviceName();
+      final hosts = candidateHosts.isNotEmpty ? candidateHosts : [host];
+      final profile = await ApiClient.pairWithCandidates(
+        hosts: hosts,
         port: port,
         pin: pin.trim(),
         serverName: serverName,
+        deviceName: deviceName,
       );
       if (!mounted) return;
       await context.read<AppState>().addOrUpdateProfile(profile, activate: true);
@@ -97,6 +102,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
     _pinCtrl.text = payload.pin;
     await _pairWith(
       host: payload.host,
+      candidateHosts: payload.allHosts,
       port: payload.port,
       pin: payload.pin,
       serverName: payload.name,
@@ -125,7 +131,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
               maxLength: 6,
               decoration: const InputDecoration(
                 labelText: '6 位配对 PIN 码',
-                hintText: '在电脑访问 /pair 查看',
+                hintText: '在电脑端 AV Pocket「手机互联」查看',
               ),
             ),
           ],
@@ -146,6 +152,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
     if (pin != null && pin.isNotEmpty) {
       await _pairWith(
         host: srv.ip,
+        candidateHosts: srv.ips,
         port: srv.port,
         pin: pin,
         serverName: srv.name,
@@ -192,7 +199,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
                         ),
                         SizedBox(height: 4),
                         Text(
-                          '连接 PC 端 AV 助手，内置 libmpv 全格式直连秒播，与目录总览实时同步。',
+                          '连接电脑端 AV Pocket，内置 libmpv 全格式直连秒播，双端观看进度实时同步。',
                           style: TextStyle(color: AppColors.muted, fontSize: 12.5),
                         ),
                       ],
@@ -227,7 +234,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
             ),
             onPressed: _pairing ? null : _openQrScanner,
             icon: const Icon(Icons.qr_code_scanner_rounded),
-            label: const Text('扫码配对（推荐 · 扫描 PC 端 /pair 二维码）'),
+            label: const Text('扫码配对（推荐 · 扫描电脑端「手机互联」二维码）'),
           ),
           const SizedBox(height: 18),
 
@@ -264,7 +271,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
               child: Text(
                 _scanning
                     ? '正在局域网广播探测 PC 服务（UDP 8766）…'
-                    : '暂未发现电脑服务。\n请确保 PC 已双击「启动助手.bat」，手机与电脑在同一 Wi-Fi；如仍无法发现，请在电脑运行 _工具\\配置局域网防火墙.bat 或使用下方扫码/手动连接。',
+                    : '暂未发现电脑服务。\n请确保电脑已打开 AV Pocket 且与手机在同一 Wi-Fi；如仍未发现，可在电脑端「手机互联」点击「放通 Windows 防火墙」，或直接使用扫码/手动连接。',
                 style: const TextStyle(color: AppColors.muted, fontSize: 12.5, height: 1.5),
               ),
             )
@@ -332,7 +339,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
                   maxLength: 6,
                   decoration: const InputDecoration(
                     labelText: '6 位配对 PIN 码',
-                    hintText: '在电脑浏览器打开 http://127.0.0.1:8765/pair',
+                    hintText: '在电脑端 AV Pocket「手机互联」查看',
                     counterText: '',
                   ),
                 ),

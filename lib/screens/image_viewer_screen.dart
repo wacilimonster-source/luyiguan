@@ -11,6 +11,7 @@ import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../utils/formatters.dart';
 import '../utils/media_sort.dart';
+import '../widgets/blur_cover_image.dart';
 import '../widgets/confirm_dialogs.dart';
 
 class ImageViewerScreen extends StatefulWidget {
@@ -301,22 +302,13 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
                                   ),
                                   child: ClipRRect(
                                     borderRadius: BorderRadius.circular(4),
-                                    child: Platform.isWindows
-                                        ? Image.network(
-                                            api.imageThumbUrl(_paths[i], width: 240),
-                                            headers: api.authHeaders,
-                                            fit: BoxFit.cover,
-                                            errorBuilder: (_, _, _) =>
-                                                Container(color: AppColors.panel),
-                                          )
-                                        : CachedNetworkImage(
-                                            imageUrl: api.imageThumbUrl(_paths[i], width: 240),
-                                            cacheManager: PrivateCacheManager.instance,
-                                            httpHeaders: api.authHeaders,
-                                            fit: BoxFit.cover,
-                                            errorWidget: (ctx, url, err) =>
-                                                Container(color: AppColors.panel),
-                                          ),
+                                    child: BlurCoverImage(
+                                      relPath: _paths[i],
+                                      thumbWidth: 240,
+                                      allowBlur: false,
+                                      allowPeekOnLongPress: false,
+                                      fallbackIcon: Icons.image_outlined,
+                                    ),
                                   ),
                                 ),
                               );

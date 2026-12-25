@@ -20,11 +20,8 @@ class DirectoryTreeDrawer extends StatefulWidget {
 }
 
 class _DirectoryTreeDrawerState extends State<DirectoryTreeDrawer> {
-  final Set<String> _expanded = {
-    '01_JAV番号',
-    '02_国产合集',
-    '03_图片写真',
-  };
+  final Set<String> _expanded = {};
+  bool _defaultExpanded = false;
 
   @override
   void initState() {
@@ -56,6 +53,12 @@ class _DirectoryTreeDrawerState extends State<DirectoryTreeDrawer> {
     final catalog = state.catalog;
     final tree = catalog?.tree;
     final stats = catalog?.stats;
+    if (!_defaultExpanded && tree != null && tree.children.isNotEmpty) {
+      _defaultExpanded = true;
+      for (final root in tree.children) {
+        _expanded.add(root.path);
+      }
+    }
 
     return Drawer(
       width: MediaQuery.of(context).size.width * 0.82 > 340

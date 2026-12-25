@@ -40,14 +40,13 @@ class _Gallery3x3ScreenState extends State<Gallery3x3Screen> {
   }
 
   Future<void> _load() async {
-    final api = context.read<AppState>().api;
-    if (api == null) return;
+    final state = context.read<AppState>();
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      final (t, list) = await api.fetchGallery3x3(widget.galleryHref);
+      final (t, list) = await state.fetchGallery3x3(widget.galleryHref);
       if (!mounted) return;
       setState(() {
         _title = t;
@@ -147,112 +146,133 @@ class _Gallery3x3ScreenState extends State<Gallery3x3Screen> {
                           ],
                         ),
                       )
-                    : ListView.builder(
-                        padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
-                        itemCount: list.length,
-                        itemBuilder: (ctx, i) {
-                          final it = list[i];
-                          return Card(
-                            margin: const EdgeInsets.only(bottom: 12),
-                            clipBehavior: Clip.antiAlias,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                AspectRatio(
-                                  aspectRatio: 16 / 9,
-                                  child: InkWell(
-                                    onTap: () {
-                                      if (it.thumbRel.isEmpty) return;
-                                      final thumbs = list
-                                          .where((x) => x.thumbRel.isNotEmpty)
-                                          .map((x) => x.thumbRel)
-                                          .toList();
-                                      final idx = thumbs.indexOf(it.thumbRel);
-                                      Navigator.of(context).push(
-                                        MaterialPageRoute(
-                                          builder: (_) => ImageViewerScreen(
-                                            relPaths: thumbs,
-                                            initialIndex: idx < 0 ? 0 : idx,
-                                            recordViews: false,
-                                            allowDelete: false,
+                    : LayoutBuilder(
+                        builder: (context, constraints) {
+                          final wide = constraints.maxWidth >= 780;
+                          Widget buildItemCard(Gallery3x3Item it) {
+                            return Card(
+                              margin: wide
+                                  ? EdgeInsets.zero
+                                  : const EdgeInsets.only(bottom: 12),
+                              clipBehavior: Clip.antiAlias,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  AspectRatio(
+                                    aspectRatio: 16 / 9,
+                                    child: InkWell(
+                                      onTap: () {
+                                        if (it.thumbRel.isEmpty) return;
+                                        final thumbs = list
+                                            .where((x) => x.thumbRel.isNotEmpty)
+                                            .map((x) => x.thumbRel)
+                                            .toList();
+                                        final idx = thumbs.indexOf(it.thumbRel);
+                                        Navigator.of(context).push(
+                                          MaterialPageRoute(
+                                            builder: (_) => ImageViewerScreen(
+                                              relPaths: thumbs,
+                                              initialIndex: idx < 0 ? 0 : idx,
+                                              recordViews: false,
+                                              allowDelete: false,
+                                            ),
                                           ),
-                                        ),
-                                      );
-                                    },
-                                    child: Stack(
-                                      fit: StackFit.expand,
+                                        );
+                                      },
+                                      child: Stack(
+                                        fit: StackFit.expand,
+                                        children: [
+                                          BlurCoverImage(
+                                            relPath: it.thumbRel,
+                                            thumbWidth: 720,
+                                            allowBlur: true,
+                                            allowPeekOnLongPress: true,
+                                          ),
+                                          if (it.res.isNotEmpty)
+                                            Positioned(
+                                              left: 8,
+                                              bottom: 8,
+                                              child: _badge(it.res, AppColors.accent),
+                                            ),
+                                          if (it.durationStr.isNotEmpty)
+                                            Positioned(
+                                              right: 8,
+                                              bottom: 8,
+                                              child: _badge(it.durationStr, Colors.black87),
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                  Padding(
+                                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                                    child: Row(
                                       children: [
-                                        BlurCoverImage(
-                                          relPath: it.thumbRel,
-                                          thumbWidth: 720,
-                                          allowBlur: true,
-                                          allowPeekOnLongPress: true,
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                it.name,
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontSize: 13.5,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 3),
+                                              Text(
+                                                '${it.sizeStr}${it.res.isNotEmpty ? " · ${it.res}" : ""}',
+                                                style: const TextStyle(
+                                                  color: AppColors.muted,
+                                                  fontSize: 11.5,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
                                         ),
-                                        if (it.res.isNotEmpty)
-                                          Positioned(
-                                            left: 8,
-                                            bottom: 8,
-                                            child: _badge(it.res, AppColors.accent),
+                                        const SizedBox(width: 8),
+                                        FilledButton.icon(
+                                          style: FilledButton.styleFrom(
+                                            backgroundColor: AppColors.accent,
+                                            foregroundColor: Colors.white,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                              vertical: 8,
+                                            ),
                                           ),
-                                        if (it.durationStr.isNotEmpty)
-                                          Positioned(
-                                            right: 8,
-                                            bottom: 8,
-                                            child: _badge(it.durationStr, Colors.black87),
-                                          ),
+                                          onPressed: it.videoExists
+                                              ? () => _playItem(it, list)
+                                              : null,
+                                          icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                                          label: const Text('播放'),
+                                        ),
                                       ],
                                     ),
                                   ),
-                                ),
-                                Padding(
-                                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-                                  child: Row(
-                                    children: [
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment: CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              it.name,
-                                              maxLines: 2,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                fontSize: 13.5,
-                                                fontWeight: FontWeight.w600,
-                                              ),
-                                            ),
-                                            const SizedBox(height: 3),
-                                            Text(
-                                              '${it.sizeStr}${it.res.isNotEmpty ? " · ${it.res}" : ""}',
-                                              style: const TextStyle(
-                                                color: AppColors.muted,
-                                                fontSize: 11.5,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      FilledButton.icon(
-                                        style: FilledButton.styleFrom(
-                                          backgroundColor: AppColors.accent,
-                                          foregroundColor: Colors.white,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 12,
-                                            vertical: 8,
-                                          ),
-                                        ),
-                                        onPressed: it.videoExists
-                                            ? () => _playItem(it, list)
-                                            : null,
-                                        icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                                        label: const Text('播放'),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
+                                ],
+                              ),
+                            );
+                          }
+
+                          if (wide) {
+                            return GridView.builder(
+                              padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                                maxCrossAxisExtent: 460,
+                                crossAxisSpacing: 14,
+                                mainAxisSpacing: 14,
+                                childAspectRatio: 1.25,
+                              ),
+                              itemCount: list.length,
+                              itemBuilder: (_, i) => buildItemCard(list[i]),
+                            );
+                          }
+                          return ListView.builder(
+                            padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+                            itemCount: list.length,
+                            itemBuilder: (_, i) => buildItemCard(list[i]),
                           );
                         },
                       ),

@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import 'screens/connect_screen.dart';
 import 'screens/desktop_shell.dart';
 import 'screens/main_shell.dart';
+import 'services/tray_service.dart';
 import 'state/app_state.dart';
 import 'theme/app_theme.dart';
 
@@ -49,11 +50,15 @@ void main(List<String> args) {
   final initialLanPort = parseLanPortArg(args);
   runApp(
     ChangeNotifierProvider(
-      create: (_) => AppState()
-        ..init(
+      create: (_) {
+        final state = AppState();
+        state.init(
           initialMediaRoot: initialMediaRoot,
           initialLanPort: initialLanPort,
-        ),
+        );
+        TrayService.attach(state);
+        return state;
+      },
       child: const AVPocketApp(),
     ),
   );

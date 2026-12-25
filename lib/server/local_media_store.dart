@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -35,6 +36,13 @@ class LocalMediaStore {
   };
   final Map<String, List<double>> _pairFailures = {};
   final Random _rng = Random.secure();
+
+  Timer? _viewsSaveTimer;
+  Timer? _favsSaveTimer;
+  bool _viewsDirty = false;
+  bool _favsDirty = false;
+  bool _viewsWriting = false;
+  bool _favsWriting = false;
 
   LocalMediaStore._(this.mediaRoot, this.dataDir);
 
@@ -100,6 +108,54 @@ class LocalMediaStore {
       }
     }
     tmp.renameSync(path);
+  }
+
+  Future<void> _atomicWriteJsonAsync(
+    String path,
+    Map<String, dynamic> obj, {
+    bool pretty = false,
+  }) async {
+    final f = File(path);
+    await f.parent.create(recursive: true);
+    final tmp = File('$path.tmp');
+    final text = pretty
+        ? const JsonEncoder.withIndent('  ').convert(obj)
+        : jsonEncode(obj);
+    await tmp.writeAsString(text, flush: true);
+    if (await f.exists()) {
+      try {
+        await tmp.rename(path);
+        return;
+      } catch (_) {
+        await f.writeAsString(text, flush: true);
+        try {
+          await tmp.delete();
+        } catch (_) {}
+        return;
+      }
+    }
+    await tmp.rename(path);
+  }
+
+  /// Flushes any pending debounced views/favorites writes synchronously.
+  /// Called during clean app shutdown so no progress or favorites are lost.
+  void flushSync() {
+    _viewsSaveTimer?.cancel();
+    _viewsSaveTimer = null;
+    if (_viewsDirty) {
+      _viewsDirty = false;
+      try {
+        _atomicWriteJson(viewsPath, {'version': 1, 'files': _views});
+      } catch (_) {}
+    }
+    _favsSaveTimer?.cancel();
+    _favsSaveTimer = null;
+    if (_favsDirty) {
+      _favsDirty = false;
+      try {
+        _atomicWriteJson(favsPath, {'version': 1, ..._favs});
+      } catch (_) {}
+    }
   }
 
   // ---------- Auth ----------
@@ -265,7 +321,30 @@ class LocalMediaStore {
     } catch (_) {}
   }
 
-  void _saveViews() => _atomicWriteJson(viewsPath, {'version': 1, 'files': _views});
+  void _saveViews() {
+    _viewsDirty = true;
+    _viewsSaveTimer?.cancel();
+    _viewsSaveTimer = Timer(const Duration(milliseconds: 250), _pumpViewsWrite);
+  }
+
+  Future<void> _pumpViewsWrite() async {
+    if (_viewsWriting || !_viewsDirty) return;
+    _viewsWriting = true;
+    try {
+      while (_viewsDirty) {
+        _viewsDirty = false;
+        final snapshot = <String, dynamic>{
+          'version': 1,
+          'files': Map<String, dynamic>.from(_views),
+        };
+        try {
+          await _atomicWriteJsonAsync(viewsPath, snapshot);
+        } catch (_) {}
+      }
+    } finally {
+      _viewsWriting = false;
+    }
+  }
 
   Map<String, dynamic> getAllViews() => Map<String, dynamic>.from(_views);
 
@@ -282,6 +361,27 @@ class LocalMediaStore {
     _views[key] = rec;
     _saveViews();
     return {...rec, 'key': key};
+  }
+
+  int batchRecordViews(List<String> relKeys) {
+    if (relKeys.isEmpty) return 0;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    var count = 0;
+    for (final raw in relKeys) {
+      final key = _normKey(raw);
+      if (key.isEmpty) continue;
+      final prev = _views[key];
+      final rec = prev is Map ? Map<String, dynamic>.from(prev) : <String, dynamic>{};
+      rec['first_viewed_at'] = ((rec['first_viewed_at'] as num?)?.toInt() ?? 0) > 0
+          ? (rec['first_viewed_at'] as num).toInt()
+          : now;
+      rec['last_viewed_at'] = now;
+      rec['view_count'] = ((rec['view_count'] as num?)?.toInt() ?? 0) + 1;
+      _views[key] = rec;
+      count++;
+    }
+    if (count > 0) _saveViews();
+    return count;
   }
 
   Map<String, dynamic> recordProgress(
@@ -427,7 +527,27 @@ class LocalMediaStore {
     } catch (_) {}
   }
 
-  void _saveFavs() => _atomicWriteJson(favsPath, {'version': 1, ..._favs});
+  void _saveFavs() {
+    _favsDirty = true;
+    _favsSaveTimer?.cancel();
+    _favsSaveTimer = Timer(const Duration(milliseconds: 250), _pumpFavsWrite);
+  }
+
+  Future<void> _pumpFavsWrite() async {
+    if (_favsWriting || !_favsDirty) return;
+    _favsWriting = true;
+    try {
+      while (_favsDirty) {
+        _favsDirty = false;
+        final snapshot = getAllFavorites();
+        try {
+          await _atomicWriteJsonAsync(favsPath, snapshot);
+        } catch (_) {}
+      }
+    } finally {
+      _favsWriting = false;
+    }
+  }
 
   Map<String, dynamic> getAllFavorites() => {
         'version': 1,
@@ -465,6 +585,43 @@ class LocalMediaStore {
     }
     _saveFavs();
     return (favorites: getAllFavorites(), active: active);
+  }
+
+  Map<String, dynamic> batchUpdateFavorite(
+    String action,
+    String bucket,
+    List<String> keys,
+  ) {
+    if (!_favs.containsKey(bucket)) {
+      throw ArgumentError('无效收藏分类：$bucket');
+    }
+    final list = _favs[bucket]!;
+    var changed = false;
+    for (final raw in keys) {
+      final nk = _normKey(raw);
+      if (nk.isEmpty) continue;
+      final exists = list.contains(nk);
+      if (action == 'add') {
+        if (!exists) {
+          list.insert(0, nk);
+          changed = true;
+        }
+      } else if (action == 'remove') {
+        if (exists) {
+          list.removeWhere((x) => x == nk);
+          changed = true;
+        }
+      } else {
+        if (exists) {
+          list.removeWhere((x) => x == nk);
+        } else {
+          list.insert(0, nk);
+        }
+        changed = true;
+      }
+    }
+    if (changed) _saveFavs();
+    return getAllFavorites();
   }
 
   String _normKey(String p) =>

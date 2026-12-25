@@ -132,9 +132,47 @@ void main() {
       final disc = jsonDecode(utf8.decode(reply!.data)) as Map<String, dynamic>;
       expect(disc['type'], 'av_pocket_server');
       expect(disc['port'], 28865);
+
+      // 9. SSE /api/events + batch favorites/views
+      final sseReq = await client.getUrl(Uri.parse('http://127.0.0.1:28865/api/events'));
+      final sseResp = await sseReq.close();
+      expect(sseResp.statusCode, 200);
+      final sseLines = <String>[];
+      final sseSub = sseResp
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen(sseLines.add);
+
+      req = await client.postUrl(Uri.parse('http://127.0.0.1:28865/api/favorites'));
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode({
+        'action': 'add',
+        'bucket': 'watch_later',
+        'keys': ['01_JAV/TestCol/sample.mp4'],
+      }));
+      resp = await req.close();
+      expect(resp.statusCode, 200);
+      await resp.drain<void>();
+
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      await sseSub.cancel();
+      expect(sseLines.any((l) => l.contains('favorites_updated')), isTrue);
+
+      // 10. Direct local operations still work even after LAN server is stopped
+      await server.stop();
+      expect(server.isRunning, isFalse);
+      final scanned = server.scanDirLocal('01_JAV/TestCol');
+      expect((scanned['files'] as List).length, 2);
+      final delCount = await server.deletePathsLocal(
+        ['01_JAV/TestCol/sample.mp4'],
+        permanent: true,
+      );
+      expect(delCount, 1);
+      expect(await videoFile.exists(), isFalse);
     } finally {
       client.close(force: true);
       await server.stop();
+      store.flushSync();
       await tmp.delete(recursive: true);
     }
   });

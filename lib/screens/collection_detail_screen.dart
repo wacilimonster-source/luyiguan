@@ -975,176 +975,82 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
     List<FileEntry> allContextFiles,
     AppState state,
   ) {
-    if (state.detailGridMode) {
-      return GridView.builder(
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
-        gridDelegate: Platform.isWindows
-            ? SliverGridDelegateWithMaxCrossAxisExtent(
-                maxCrossAxisExtent: state.desktopCardExtent,
-                crossAxisSpacing: 10,
-                mainAxisSpacing: 10,
-                childAspectRatio: 0.78,
-              )
-            : const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 2,
-                crossAxisSpacing: 8,
-                mainAxisSpacing: 8,
-                childAspectRatio: 0.78,
-              ),
-        itemCount: files.length,
-        itemBuilder: (ctx, i) => _buildFileGridCard(files[i], allContextFiles, state),
+    if (!state.detailGridMode) {
+      return Column(
+        children: files
+            .map((f) => _buildFileListTile(f, allContextFiles, state))
+            .toList(),
       );
     }
+
+    // Separate widescreen videos (16:9) and portrait images (3:4) so neither
+    // gets awkwardly cropped inside a one-size-fits-all card ratio.
+    final videos = <FileEntry>[];
+    final nonVideos = <FileEntry>[];
+    for (final f in files) {
+      if (f.isVideo) {
+        videos.add(f);
+      } else {
+        nonVideos.add(f);
+      }
+    }
+
     return Column(
-      children: files
-          .map((f) => _buildFileListTile(f, allContextFiles, state))
-          .toList(),
-    );
-  }
-
-  Widget _buildFileGridCard(
-    FileEntry entry,
-    List<FileEntry> contextFiles,
-    AppState state,
-  ) {
-    final rec = state.viewFor(entry.viewKey);
-    final viewed = rec?.hasViewed == true;
-    final hasProgress = rec?.hasResumeProgress == true;
-
-    return GestureDetector(
-      onSecondaryTapDown: (d) {
-        if (!Platform.isWindows) return;
-        _showFileActions(entry, contextFiles, state);
-      },
-      child: InkWell(
-      borderRadius: BorderRadius.circular(10),
-      onTap: () => _openFile(entry, contextFiles),
-      onLongPress: () => _showFileActions(entry, contextFiles, state),
-      child: Container(
-        decoration: BoxDecoration(
-          color: AppColors.card,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: viewed ? AppColors.viewedBorder : AppColors.border,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (videos.isNotEmpty)
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: Platform.isWindows
+                ? SliverGridDelegateWithMaxCrossAxisExtent(
+                    maxCrossAxisExtent: state.desktopCardExtent + 65,
+                    crossAxisSpacing: 12,
+                    mainAxisSpacing: 12,
+                    childAspectRatio: 1.32,
+                  )
+                : const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 2,
+                    crossAxisSpacing: 8,
+                    mainAxisSpacing: 8,
+                    childAspectRatio: 1.24,
+                  ),
+            itemCount: videos.length,
+            itemBuilder: (ctx, i) => _CollectionFileCard(
+              entry: videos[i],
+              record: state.viewFor(videos[i].viewKey),
+              onTap: () => _openFile(videos[i], allContextFiles),
+              onMore: () => _showFileActions(videos[i], allContextFiles, state),
+            ),
           ),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Expanded(
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  BlurCoverImage(
-                    relPath: entry.viewKey,
-                    thumbWidth: 480,
-                    allowBlur: state.blurCovers,
-                    allowPeekOnLongPress: true,
-                    fallbackIcon: entry.isVideo
-                        ? Icons.movie_outlined
-                        : (entry.isImage ? Icons.image_outlined : Icons.insert_drive_file_outlined),
+        if (videos.isNotEmpty && nonVideos.isNotEmpty)
+          const SizedBox(height: 14),
+        if (nonVideos.isNotEmpty)
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: Platform.isWindows
+                ? SliverGridDelegateWithMaxCrossAxisExtent(
+                    maxCrossAxisExtent: state.desktopCardExtent,
+                    crossAxisSpacing: 12,
+                    mainAxisSpacing: 12,
+                    childAspectRatio: 0.78,
+                  )
+                : const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 2,
+                    crossAxisSpacing: 8,
+                    mainAxisSpacing: 8,
+                    childAspectRatio: 0.78,
                   ),
-                  if (entry.isVideo)
-                    const Center(
-                      child: CircleAvatar(
-                        radius: 17,
-                        backgroundColor: Colors.black54,
-                        child: Icon(Icons.play_arrow_rounded, color: Colors.white, size: 22),
-                      ),
-                    ),
-                  Positioned(
-                    left: 6,
-                    top: 6,
-                    child: _overlayBadge(
-                      entry.ext,
-                      color: entry.isVideo
-                          ? const Color(0xFFBFDBFE)
-                          : (entry.isImage ? AppColors.green : AppColors.muted),
-                    ),
-                  ),
-                  Positioned(
-                    right: 6,
-                    top: 6,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: viewed
-                            ? AppColors.viewedBg.withValues(alpha: 0.9)
-                            : Colors.black.withValues(alpha: 0.68),
-                        borderRadius: BorderRadius.circular(5),
-                      ),
-                      child: Text(
-                        viewed ? '✓ 已看' : '未看',
-                        style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w600,
-                          color: viewed ? AppColors.viewedText : Colors.white70,
-                        ),
-                      ),
-                    ),
-                  ),
-                  Positioned(
-                    right: 6,
-                    bottom: hasProgress ? 8 : 6,
-                    child: _overlayBadge(fmtSize(entry.size)),
-                  ),
-                  if (hasProgress)
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      child: LinearProgressIndicator(
-                        value: rec!.progressFraction,
-                        minHeight: 3,
-                        color: AppColors.accent,
-                        backgroundColor: Colors.white24,
-                      ),
-                    ),
-                ],
-              ),
+            itemCount: nonVideos.length,
+            itemBuilder: (ctx, i) => _CollectionFileCard(
+              entry: nonVideos[i],
+              record: state.viewFor(nonVideos[i].viewKey),
+              onTap: () => _openFile(nonVideos[i], allContextFiles),
+              onMore: () => _showFileActions(nonVideos[i], allContextFiles, state),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(8, 6, 4, 6),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          entry.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          viewed
-                              ? fmtViewDate(rec!.lastViewedAt)
-                              : '未查看',
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            color: viewed ? AppColors.viewedText : AppColors.muted,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                    icon: const Icon(Icons.more_vert_rounded, size: 17, color: AppColors.muted),
-                    onPressed: () => _showFileActions(entry, contextFiles, state),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    ),
+          ),
+      ],
     );
   }
 
@@ -1359,6 +1265,258 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
       child: Text(
         text,
         style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.w600),
+      ),
+    );
+  }
+}
+
+class _CollectionFileCard extends StatefulWidget {
+  final FileEntry entry;
+  final ViewRecord? record;
+  final VoidCallback onTap;
+  final VoidCallback onMore;
+
+  const _CollectionFileCard({
+    required this.entry,
+    required this.record,
+    required this.onTap,
+    required this.onMore,
+  });
+
+  @override
+  State<_CollectionFileCard> createState() => _CollectionFileCardState();
+}
+
+class _CollectionFileCardState extends State<_CollectionFileCard> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final entry = widget.entry;
+    final rec = widget.record;
+    final viewed = rec?.hasViewed == true;
+    final hasProgress = rec?.hasResumeProgress == true;
+    final extUpper = entry.ext.toUpperCase();
+    final showExt = entry.isVideo
+        ? extUpper != 'MP4'
+        : (entry.isImage ? (extUpper == 'GIF' || extUpper == 'HEIC') : true);
+
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onSecondaryTapDown: (_) {
+          if (!Platform.isWindows) return;
+          widget.onMore();
+        },
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: widget.onTap,
+          onLongPress: widget.onMore,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            decoration: BoxDecoration(
+              color: _hovered ? AppColors.cardHover : AppColors.card,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _hovered
+                    ? AppColors.accent.withValues(alpha: 0.55)
+                    : (viewed ? AppColors.viewedBorder : AppColors.border),
+              ),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      BlurCoverImage(
+                        relPath: entry.viewKey,
+                        thumbWidth: 480,
+                        allowPeekOnLongPress: true,
+                        fallbackIcon: entry.isVideo
+                            ? Icons.movie_outlined
+                            : (entry.isImage
+                                ? Icons.image_outlined
+                                : Icons.insert_drive_file_outlined),
+                      ),
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        height: 38,
+                        child: IgnorePointer(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.bottomCenter,
+                                end: Alignment.topCenter,
+                                colors: [
+                                  Colors.black.withValues(alpha: 0.72),
+                                  Colors.transparent,
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (entry.isVideo && Platform.isWindows)
+                        Center(
+                          child: IgnorePointer(
+                            child: AnimatedOpacity(
+                              opacity: _hovered ? 1.0 : 0.0,
+                              duration: const Duration(milliseconds: 140),
+                              child: Container(
+                                width: 38,
+                                height: 38,
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.62),
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: Colors.white30),
+                                ),
+                                child: const Icon(
+                                  Icons.play_arrow_rounded,
+                                  color: Colors.white,
+                                  size: 24,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (showExt)
+                        Positioned(
+                          left: 7,
+                          top: 7,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1.5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.68),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Text(
+                              extUpper,
+                              style: TextStyle(
+                                color: entry.isVideo
+                                    ? const Color(0xFFBFDBFE)
+                                    : AppColors.green,
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (viewed)
+                        Positioned(
+                          right: 7,
+                          top: 7,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1.5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.viewedBg.withValues(alpha: 0.88),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: const Text(
+                              '✓ 已看',
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w600,
+                                color: AppColors.viewedText,
+                              ),
+                            ),
+                          ),
+                        ),
+                      Positioned(
+                        right: 8,
+                        bottom: hasProgress ? 7 : 5,
+                        child: Text(
+                          fmtSize(entry.size),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                            shadows: [
+                              Shadow(color: Colors.black54, blurRadius: 4),
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (hasProgress)
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          child: LinearProgressIndicator(
+                            value: rec!.progressFraction,
+                            minHeight: 3,
+                            color: AppColors.accent,
+                            backgroundColor: Colors.white24,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(9, 6, 4, 6),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              entry.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            if (viewed) ...[
+                              const SizedBox(height: 1),
+                              Text(
+                                fmtViewDate(rec!.lastViewedAt),
+                                style: const TextStyle(
+                                  fontSize: 10,
+                                  color: AppColors.viewedText,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      AnimatedOpacity(
+                        opacity: (!Platform.isWindows || _hovered) ? 1.0 : 0.45,
+                        duration: const Duration(milliseconds: 140),
+                        child: IconButton(
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 26,
+                            minHeight: 26,
+                          ),
+                          icon: const Icon(
+                            Icons.more_vert_rounded,
+                            size: 16,
+                            color: AppColors.muted,
+                          ),
+                          onPressed: widget.onMore,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
